@@ -12,7 +12,8 @@ const {
 } = require('instagram-private-api');
 
 const { loadConfig, loadSession, saveSession, clearSession, PATHS } = require('./config');
-const { applyCookies } = require('./browser');
+const browser = require('./browser');
+const { applyCookies } = browser;
 const { say, paint, out, pace } = require('./util');
 
 async function ask(question) {
@@ -66,7 +67,11 @@ async function persistSession(ig, username) {
 }
 
 async function login({ username, password, config = loadConfig() }) {
-  if (!username) throw new Error('username required: insta login -u <username>');
+  if (!username) throw new Error('username or email required: insta login -u <username|email>');
+  // Email identifiers go through the web endpoint; the mobile endpoint only takes handles.
+  if (String(username).includes('@')) {
+    return loginWithWeb({ identifier: username, password, config });
+  }
   const ig = buildClient(config);
   ig.state.generateDevice(username);
 
@@ -102,7 +107,8 @@ async function login({ username, password, config = loadConfig() }) {
     } else if (err instanceof IgLoginBadPasswordError) {
       throw new Error('bad password');
     } else if (err instanceof IgLoginInvalidUserError) {
-      throw new Error('user does not exist');
+      // Handle rejected — could be an email, a renamed account, or a typo. Try web.
+      return loginWithWeb({ identifier: username, password, config });
     } else {
       throw err;
     }
@@ -145,6 +151,33 @@ async function loginWithCookies({ cookies, username, config = loadConfig() }) {
   const me = await ig.account.currentUser();
   await persistSession(ig, me.username || username || null);
   return { ig, user: me, userId: info.userId, cookieCount: info.cookies };
+}
+
+// Web login path: works with a username *or* an email, returns cookies, no device
+// registration call, no checkpoint in the common case.
+async function loginWithWeb({ identifier, password, config = loadConfig(), onTwoFactor }) {
+  if (!identifier) throw new Error('username or email required');
+  let pass = password || process.env.INSTA_PASSWORD;
+  if (!pass) pass = await askSecret(`password for ${identifier}: `);
+
+  const result = await browser.webLogin({
+    identifier,
+    password: pass,
+    onTwoFactor: onTwoFactor || (async () => ask('2FA code: ')),
+  });
+
+  let cookies = result.cookies;
+  const pk = result.user?.pk;
+  if (pk && !cookies.some((cookie) => cookie.name === 'ds_user_id')) {
+    cookies = [...cookies, { name: 'ds_user_id', value: String(pk), domain: '.instagram.com', secure: true }];
+  }
+
+  const ig = buildClient(config);
+  ig.state.generateDevice(result.user?.username || String(identifier).split('@')[0]);
+  await applyCookies(ig, cookies);
+  const me = await ig.account.currentUser();
+  await persistSession(ig, me.username);
+  return { ig, user: me, method: 'web' };
 }
 
 function getClient({ config = loadConfig(), requireSession = true } = {}) {
@@ -224,6 +257,7 @@ module.exports = {
   buildClient,
   login,
   loginWithCookies,
+  loginWithWeb,
   verifyCheckpoint,
   getClient,
   sessionInfo,

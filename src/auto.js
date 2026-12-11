@@ -152,54 +152,169 @@ async function autoUnfollow(ig, { days = 3, limit = 30, delays } = {}) {
   return { total: old.length, unfollowed: results };
 }
 
-// One daemon for the three passive loops. Interval in seconds.
-async function autoRun(ig, config, { interval = 90 } = {}) {
+// Continuous autopilot: every loop on its own cadence, errors never stop it.
+// A failed task backs off, the rest of the cycle keeps running.
+function buildTasks(ig, config, options) {
   const settings = config.auto || {};
-  const keywords = settings.keywords || [];
-  const replies = settings.replies || [];
-  const welcome = settings.welcomeMessage || null;
-  const state = loadState();
-  state.lastRun = new Date().toISOString();
-  saveState(state);
+  const minutes = (value, fallback) => Math.max(1, Number(value ?? fallback)) * 60000;
+  const tasks = [];
 
-  say.head(`autopilot on — every ${interval}s`);
-  say.dim(
-    `reply: ${replies.length} template(s), ${keywords.length ? `keywords ${keywords.join('|')}` : 'all messages'} · welcome: ${welcome ? 'on' : 'off'}`,
-  );
+  const replies = options.replies?.length ? options.replies : settings.replies || [];
+  const keywords = options.keywords?.length ? options.keywords : settings.keywords || [];
+  if (replies.length) {
+    tasks.push({
+      name: 'reply',
+      every: Math.max(20, Number(options.interval || 60)) * 1000,
+      run: async () => {
+        const actions = await autoReply(ig, {
+          keywords,
+          replies,
+          max: settings.replyMax || 5,
+          delays: {
+            min: settings.replyDelay?.[0] || 8000,
+            max: settings.replyDelay?.[1] || 25000,
+          },
+        });
+        return actions.length ? `${actions.length} replied` : 'no new matching DMs';
+      },
+    });
+  }
+
+  if (settings.welcomeMessage) {
+    tasks.push({
+      name: 'welcome',
+      every: minutes(settings.welcomeEvery, 15),
+      run: async () => {
+        const result = await autoWelcome(ig, {
+          message: settings.welcomeMessage,
+          max: settings.welcomeMax || 10,
+          delays: { min: 10000, max: 30000 },
+        });
+        return result.sent.length ? `${result.sent.length} welcomed (${result.newcomers} new)` : 'no new followers';
+      },
+    });
+  }
+
+  const engageTags = options.engage?.length ? options.engage : settings.engageTags || [];
+  if (engageTags.length) {
+    let index = 0;
+    tasks.push({
+      name: 'engage',
+      every: minutes(settings.engageEvery, 30),
+      run: async () => {
+        const { engageHashtag } = require('./feed');
+        const tag = engageTags[index % engageTags.length];
+        index += 1;
+        const result = await engageHashtag(ig, {
+          tag,
+          count: settings.engageCount || 10,
+          like: true,
+          comment: options.comment || settings.engageComment || null,
+          delays: {
+            min: settings.engageDelay?.[0] || 5000,
+            max: settings.engageDelay?.[1] || 15000,
+          },
+        });
+        return `${tag}: ${result.filter((row) => !row.error).length}/${result.length} engaged`;
+      },
+    });
+  }
+
+  if (options.stories !== false && settings.viewStories !== false) {
+    tasks.push({
+      name: 'stories',
+      every: minutes(settings.storiesEvery, 20),
+      run: async () => {
+        const { viewStories } = require('./feed');
+        const result = await viewStories(ig, { limit: settings.storiesLimit || 20 });
+        const viewed = result.reduce((sum, row) => sum + (row.viewed || 0), 0);
+        return `${viewed} story item(s) across ${result.length} account(s)`;
+      },
+    });
+  }
+
+  if (options.reels !== false && settings.watchReels !== false) {
+    tasks.push({
+      name: 'reels',
+      every: minutes(settings.reelsEvery, 45),
+      run: async () => {
+        const { watchReels } = require('./feed');
+        const watched = await watchReels(ig, {
+          count: options.reelsCount || settings.reelsCount || 10,
+          likeChance: options.likeChance ?? settings.reelsLikeChance ?? 0.1,
+          dwell: [3000, 8000],
+        });
+        return `${watched.length} reel(s) watched`;
+      },
+    });
+  }
+
+  const unfollowDays = options.unfollowDays ?? settings.unfollowDays ?? 0;
+  if (unfollowDays > 0) {
+    tasks.push({
+      name: 'unfollow',
+      every: minutes(settings.unfollowEvery, 360),
+      run: async () => {
+        const result = await autoUnfollow(ig, {
+          days: unfollowDays,
+          limit: settings.unfollowLimit || 30,
+          delays: { min: 5000, max: 14000 },
+        });
+        const done = result.unfollowed.filter((row) => row.unfollowed).length;
+        return done ? `${done} unfollowed` : 'nothing old enough';
+      },
+    });
+  }
+
+  return tasks;
+}
+
+async function autoRun(ig, config, options = {}) {
+  const interval = Math.max(20, Number(options.interval || 60));
+  const tasks = buildTasks(ig, config, { ...options, interval });
+  if (!tasks.length) {
+    throw new Error('nothing to automate — set auto.replies, auto.welcomeMessage, --engage, or --unfollow-days');
+  }
+
+  say.head(`autopilot on — ${tasks.length} loop(s)`);
+  for (const task of tasks) {
+    say.dim(`${task.name}: every ${Math.round(task.every / 60000)}m`);
+    task.nextAt = Date.now();
+    task.failures = 0;
+  }
 
   let stopping = false;
   const stop = () => {
     stopping = true;
-    say.info('autopilot stopping');
+    say.info('autopilot stopping after the current task');
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
 
   while (!stopping) {
-    try {
-      if (replies.length) {
-        const actions = await autoReply(ig, {
-          keywords,
-          replies,
-          max: settings.replyMax || 5,
-          delays: { min: settings.replyDelay?.[0] || 8000, max: settings.replyDelay?.[1] || 25000 },
-        });
-        if (actions.length) say.info(`replied to ${actions.length} message(s)`);
+    for (const task of tasks) {
+      if (stopping) break;
+      if (Date.now() < task.nextAt) continue;
+      try {
+        const summary = await task.run();
+        task.failures = 0;
+        task.nextAt = Date.now() + task.every;
+        if (summary) say.ok(`${task.name}: ${summary}`);
+      } catch (err) {
+        task.failures += 1;
+        const backoff = Math.min(task.every * 2 ** Math.min(task.failures, 4), 30 * 60000);
+        task.nextAt = Date.now() + backoff;
+        say.err(`${task.name}: ${err.message} — retry in ${Math.round(backoff / 60000)}m`);
       }
-      if (welcome) {
-        const result = await autoWelcome(ig, {
-          message: welcome,
-          max: settings.welcomeMax || 10,
-          delays: { min: 10000, max: 30000 },
-        });
-        if (result.newcomers) say.info(`${result.newcomers} new follower(s), welcomed ${result.sent.length}`);
-      }
-    } catch (err) {
-      say.err(`autopilot tick: ${err.message}`);
     }
-    for (let i = 0; i < interval * 4 && !stopping; i += 1) await sleep(250);
+    if (options.once) break;
+
+    const next = Math.min(...tasks.map((task) => task.nextAt));
+    const waitFor = Math.max(1000, Math.min(next - Date.now(), 30000));
+    for (let waited = 0; waited < waitFor && !stopping; waited += 250) await sleep(250);
   }
-  return { stopped: true };
+
+  return { stopped: true, tasks: tasks.map((task) => task.name) };
 }
 
 module.exports = {

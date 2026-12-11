@@ -79,10 +79,11 @@ function buildProgram() {
   program
     .command('login')
     .description('log in and save the session (browser, cookies or password)')
-    .option('-u, --username <username>', 'instagram username')
+    .option('-u, --username <username|email>', 'handle or email, works for every login route')
     .option('-p, --password <password>', 'password (else prompt or $INSTA_PASSWORD)')
-    .option('--browser', 'open a private browser, you log in, the session is captured')
+    .option('--browser', 'open a private browser, fill -u/-p, you solve 2FA/checkpoint')
     .option('--attach', 'use a chrome already started with --remote-debugging-port')
+    .option('--api', 'skip the browser and use the API/web login endpoint')
     .option('--port <port>', 'debug port for --attach', '9222')
     .option('--keep-open', 'leave the browser window open after capture')
     .option('--sessionid <id>', 'log in with a sessionid cookie')
@@ -93,16 +94,53 @@ function buildProgram() {
       const capability = require('./capability');
       let user;
       let ig;
+      // A plain `insta login -u x` uses the browser when one exists: real web login,
+      // no mobile device registration, far fewer checkpoints. --no-browser forces API.
+      const wantsBrowser =
+        options.browser ||
+        (!options.api && !options.cookies && !options.sessionid && Boolean(browser.findChrome()));
 
-      if (options.browser || options.attach) {
-        const captured = options.browser
-          ? await browser.loginWithBrowser({ keepOpen: options.keepOpen })
-          : await browser.loginWithAttachedBrowser({ port: Number(options.port) });
-        say.ok(`captured ${browser.describeCookies(captured.cookies)}`);
-        if (captured.keepOpen) say.dim('browser left open — close it when you are done');
-        const result = await client.loginWithCookies({ cookies: captured.cookies, username: options.username });
-        user = result.user;
-        ig = result.ig;
+      if (wantsBrowser || options.attach) {
+        // Browser route: fill what we were given, ask for the rest, let instagram
+        // do 2FA/checkpoint in the same window. The session is captured afterwards.
+        let password = options.password || process.env.INSTA_PASSWORD;
+        if (!password) {
+          const field =
+            options.username && String(options.username).includes('@') ? 'email' : 'username';
+          password = await client.askSecret(`password for ${options.username || field}: `);
+        }
+        const askCode = () => client.ask('2FA code from the app: ');
+        let captured = null;
+        try {
+          captured = options.attach
+            ? await browser.loginWithAttachedBrowser({
+                port: Number(options.port),
+                identifier: options.username,
+                password,
+                askCode,
+              })
+            : await browser.loginWithBrowser({
+                keepOpen: options.keepOpen,
+                identifier: options.username,
+                password,
+                askCode,
+              });
+        } catch (err) {
+          if (!/no chrome|never opened the debug port/i.test(err.message)) throw err;
+          say.warn(`${err.message}`);
+          say.dim('falling back to the web login endpoint — same cookies, no browser');
+          const result = await client.loginWithWeb({ identifier: options.username, password });
+          user = result.user;
+          ig = result.ig;
+        }
+
+        if (captured) {
+          say.ok(`captured ${browser.describeCookies(captured.cookies)}`);
+          if (captured.keepOpen) say.dim('browser left open — close it when you are done');
+          const result = await client.loginWithCookies({ cookies: captured.cookies, username: options.username });
+          user = result.user;
+          ig = result.ig;
+        }
       } else if (options.sessionid) {
         const resolved = await browser.resolveSessionid(options.sessionid);
         const cookies = browser.sessionidCookies(options.sessionid, {
@@ -124,7 +162,12 @@ function buildProgram() {
       }
 
       say.ok(`logged in as @${user.username}`);
-      out({ ok: true, username: user.username, method: options.browser ? 'browser' : options.attach ? 'attach' : options.sessionid ? 'sessionid' : options.cookies ? 'cookies' : 'password', session: PATHS.session });
+      out({
+        ok: true,
+        username: user.username,
+        method: options.sessionid ? 'sessionid' : options.cookies ? 'cookies' : options.attach ? 'attach' : wantsBrowser ? 'browser' : 'password',
+        session: PATHS.session,
+      });
 
       if (options.map !== false) {
         say.info('mapping endpoints…');
@@ -1135,10 +1178,35 @@ function buildProgram() {
 
   autom
     .command('run')
-    .description('daemon: auto reply + welcome followers forever')
-    .option('--interval <seconds>', 'tick interval', '90')
+    .description('continuous autopilot: reply, welcome, engage, view, watch, unfollow')
+    .option('--interval <seconds>', 'reply loop cadence', '60')
+    .option('--engage <tags>', 'hashtags to rotate through, comma separated')
+    .option('--comment <text>', 'comment template while engaging')
+    .option('-r, --reply <text>', 'reply template override, repeatable', (value, previous) => [...previous, value], [])
+    .option('-k, --keyword <words>', 'keyword filter for replies, comma separated')
+    .option('--no-stories', 'skip story viewing loop')
+    .option('--no-reels', 'skip reels watch loop')
+    .option('--reels-count <n>', 'reels per loop', '10')
+    .option('--like-chance <n>', 'like probability while watching reels', '0.1')
+    .option('--unfollow-days <n>', 'unfollow accounts followed more than N days ago')
+    .option('--once', 'run every due loop once and exit')
     .action(async (options) => {
-      await withClient(({ ig, config }) => auto.autoRun(ig, config, { interval: Number(options.interval) }));
+      const result = await withClient(({ ig, config }) =>
+        auto.autoRun(ig, config, {
+          interval: Number(options.interval),
+          engage: parseList(options.engage),
+          comment: options.comment,
+          replies: options.reply,
+          keywords: parseList(options.keyword),
+          stories: options.stories,
+          reels: options.reels,
+          reelsCount: Number(options.reelsCount),
+          likeChance: Number(options.likeChance),
+          unfollowDays: options.unfollowDays ? Number(options.unfollowDays) : undefined,
+          once: Boolean(options.once),
+        }),
+      );
+      out(result);
     });
 
   autom

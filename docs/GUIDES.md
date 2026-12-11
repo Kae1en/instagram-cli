@@ -40,20 +40,36 @@ Instagram sees a normal web session, and the CLI only picks up the cookies after
 pkg install chromium
 # desktop: any chrome/chromium/brave/edge works, or set CHROME_PATH
 
-insta login --browser
+# fully automatic: handle or email + password, nothing to type in the window
+insta login --browser -u you@mail.com -p 'secret'
+
+# or let it prompt for the password
+insta login --browser -u yourname
 ```
 
 What happens:
 
 1. The CLI starts a private Chrome profile at `~/.config/instagram-cli/browser-profile`
    with a debug port on `127.0.0.1` only.
-2. A window opens on Instagram's login page. You sign in with password, 2FA, or clear a
-   checkpoint — whatever it asks. Your password never reaches the CLI.
-3. Every 1.5s the CLI checks the cookie jar over CDP for `sessionid` + `ds_user_id`.
-4. On capture it reads `sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did`, `rur`,
+2. A window opens on Instagram's login page. If the form sits behind a modal, the CLI
+   clicks through to it.
+3. The handle or email goes into the username field, the password into the password
+   field, and the form is submitted. Both identifier kinds work — this is the web login,
+   not the mobile one.
+4. If Instagram asks for 2FA, the CLI spots the code field, asks in the terminal, and
+   types the code in. If it throws a checkpoint, the window stays open, you clear it
+   there, and the CLI keeps polling.
+5. Every 1.5s the CLI checks the cookie jar over CDP for `sessionid` + `ds_user_id`.
+6. On capture it reads `sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did`, `rur`,
    writes them into the client state, verifies with `current_user`, saves the session,
-   and closes the browser.
-5. `insta map` runs automatically and prints which endpoint groups answered.
+   and closes the browser (unless `--keep-open`).
+7. `insta map` runs automatically and prints which endpoint groups answered.
+
+Password sources, in order: `-p`, `$INSTA_PASSWORD`, hidden prompt. With `--attach` on a
+browser that is already logged in, no password is needed at all.
+
+No Chrome installed? The command says so and falls back to the web login endpoint with
+the same credentials — same cookies, no window.
 
 Leaving the browser open for another account swap:
 
@@ -73,6 +89,15 @@ No browser automation at all:
 ```bash
 insta login --sessionid "$(pbpaste)"     # one value, csrf + user id resolved for you
 insta login --cookies "sessionid=...; csrftoken=...; ds_user_id=..."
+```
+
+Plain password login, no browser. An email identifier is routed to the web endpoint
+automatically; a handle goes to the mobile endpoint and falls back to web if the handle
+is rejected:
+
+```bash
+insta login -u you@mail.com
+insta login -u yourname
 ```
 
 The sessionid route fetches the homepage to grab `csrftoken` and calls the web
@@ -161,13 +186,44 @@ insta auto dm leads.txt -t "saw your reel — open to a collab?" --limit 20
 # welcome new followers
 insta auto welcome -t "thanks for following — new drop friday" --max 15
 
-# everything on a timer
-insta auto run --interval 90
+# everything at once, continuously
+insta auto run \
+  -k "price,link" -r "sent you the details" \
+  --engage streetphotography --comment "clean frame" \
+  --reels-count 12 --like-chance 0.15 \
+  --unfollow-days 3
 ```
+
+`auto run` is one daemon running every loop on its own cadence:
+
+| loop | default cadence | what it does |
+|---|---|---|
+| reply | `--interval` (60s) | keyword-matched replies to new DMs |
+| welcome | 15m | DM to new followers, diffed against the last snapshot |
+| engage | 30m | like (+ optional comment) on a rotating hashtag |
+| stories | 20m | view the tray |
+| reels | 45m | watch N reels, dwell, like at `--like-chance` |
+| unfollow | 6h | drop follows older than `--unfollow-days` |
+
+A failing loop backs off (`min(every * 2^n, 30m)`) and the rest keep going. `--once`
+runs every due loop once and exits — cron and Termux:Boot friendly.
 
 `auto reply` remembers each answered message id in `auto-state.json`, so restarting
 the daemon never double-replies. `auto welcome` diffs your follower list against the
 previous snapshot.
+
+Everything is config-driven, so a bare `insta auto run` works:
+
+```bash
+insta config set auto.replies='["sent you the details","check requests"]'
+insta config set auto.keywords='["price","link"]'
+insta config set auto.engageTags='["streetphotography"]'
+insta config set auto.engageComment="clean frame"
+insta config set auto.welcomeMessage="thanks for following"
+insta config set auto.reelsCount=12
+insta config set auto.unfollowDays=3
+insta auto run
+```
 
 ## 5. Scheduler on a phone (Termux)
 
@@ -263,7 +319,7 @@ insta --json insights --limit 30 | jq '.totals, .bestPost'
 | reel rejected | too long / wrong codec | ≤180s, H.264 MP4; CLI converts on import |
 | `no thread with X` | never messaged | send once with `insta dm send X -t hi` |
 | scheduler silent | daemon dead | check `~/.config/instagram-cli/scheduler.log` |
-| `no chrome/chromium found` | no browser binary | `pkg install chromium` or `CHROME_PATH=/path/to/chrome` |
+| `no chrome/chromium found` | no browser binary | `pkg install chromium`, set `CHROME_PATH`, or ignore it — login falls back to the web endpoint |
 | browser login times out | window closed / wrong account | retry; cookies are polled for 5 minutes |
 | `nothing listening on 127.0.0.1:9222` | chrome not in debug mode | start it with `--remote-debugging-port=9222` |
 | `sessionid rejected` | cookie expired or wrong account | grab a fresh sessionid from devtools |

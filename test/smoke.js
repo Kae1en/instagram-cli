@@ -181,6 +181,40 @@ test('session file round-trips through disk', async () => {
   assert.equal(client.sessionInfo().username, 'disk-user');
 });
 
+test('encPassword uses the browser envelope instagram expects', () => {
+  const value = browser.encPassword('hunter2');
+  assert.match(value, /^#PWD_INSTAGRAM_BROWSER:0:\d{10}:hunter2$/);
+});
+
+test('set-cookie lines parse into jars with attributes', () => {
+  const headers = {
+    getSetCookie: () => [
+      'sessionid=abc; Domain=.instagram.com; Path=/; Secure; HttpOnly',
+      'csrftoken=xyz; Path=/; Domain=instagram.com',
+      'badcookie',
+    ],
+  };
+  const cookies = browser.extractSetCookies(headers);
+  assert.equal(cookies.length, 2);
+  assert.equal(cookies[0].secure, true);
+  assert.equal(cookies[1].domain, '.instagram.com');
+});
+
+test('webLogin refuses without credentials', async () => {
+  await assert.rejects(() => browser.webLogin({ identifier: 'a@b.c' }), /password required/);
+  await assert.rejects(() => browser.webLogin({ password: 'x' }), /username\/email and password required/);
+});
+
+test('autopilot builds the loops it is told to build', () => {
+  const autom = require('../src/auto');
+  assert.equal(typeof autom.autoRun, 'function');
+  const { DEFAULTS } = require('../src/config');
+  assert.equal(DEFAULTS.auto.viewStories, true);
+  assert.equal(DEFAULTS.auto.watchReels, true);
+  assert.equal(DEFAULTS.auto.reelsCount, 10);
+  assert.ok(Array.isArray(DEFAULTS.auto.replies));
+});
+
 test('applyCookies rejects cookies with no user id', async () => {
   const { IgApiClient } = require('instagram-private-api');
   const ig = new IgApiClient();

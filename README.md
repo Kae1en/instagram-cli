@@ -84,26 +84,42 @@ already JPEG/MP4 pass through untouched.
 Three ways in. All end with the same session file and a capability map.
 
 ```bash
-# 1. browser login — most reliable, Instagram sees a normal web login
-insta login --browser
+# 1. browser login — the default when chrome exists. handle or email, password,
+#    nothing to type in the window
+insta login -u you@mail.com -p 'secret'
+insta login -u yourname                    # prompts for the password
+insta login --browser                      # force it even without a username
+insta login --api                          # skip the browser, use the API/web endpoint
 
 # 2. attach to a Chrome you already started with remote debugging
 google-chrome --remote-debugging-port=9222
-insta login --attach --port 9222
+insta login --attach --port 9222 -u yourname -p 'secret'
 
 # 3. cookie login — no browser automation at all
 insta login --sessionid <sessionid>
 insta login --cookies "sessionid=...; csrftoken=...; ds_user_id=..."
 
-# 4. password login — works, but this is the one that triggers checkpoints
+# 4. password login through the API (handle), or the web endpoint (email)
 insta login -u yourname
+insta login -u you@mail.com
 insta verify -u yourname            # only if Instagram threw a checkpoint
 ```
 
-`--browser` launches a private Chrome/Chromium profile (separate from your daily
-browser), waits for you to finish the login however Instagram asks, then reads the
-`sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did` and `rur` cookies over CDP.
-Your password never touches the CLI. `--keep-open` leaves the window up.
+With Chrome installed, `insta login` uses the browser by default — a private profile
+(separate from your daily browser), the handle/email and password typed into the real
+login form and submitted, then whatever Instagram asks next:
+
+- **2FA** — the CLI spots the code field, asks in the terminal, types the code in.
+- **checkpoint** — the window stays open, you clear it there ("this was me"), the CLI
+  keeps polling and captures the session the moment it lands.
+
+It then reads `sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did` and `rur` over
+CDP. `--keep-open` leaves the window up. No Chrome installed? The command falls back
+to the web login endpoint with the same credentials instead of failing.
+
+Password handling: `-p`, `$INSTA_PASSWORD`, or a hidden prompt. `--browser` needs it
+only for the autofill; `--sessionid` and `--attach` on an already-logged-in browser
+never see it.
 
 `--sessionid` takes one value: it fetches `csrftoken` from the homepage and the user id
 from the web `current_user` endpoint, so you do not have to hunt for three cookies.
@@ -134,7 +150,9 @@ includes the cookie jar and device fingerprint, so later runs look like the same
 
 | command | does |
 |---|---|
-| `insta login --browser [--keep-open]` | private browser, human login, cookie capture |
+| `insta login [-u <user\|email>] [-p <pass>]` | browser login with autofill when chrome exists |
+| `insta login --browser [--keep-open]` | force the browser route |
+| `insta login --api` | force the API/web endpoint, no browser |
 | `insta login --attach [--port 9222]` | reuse a Chrome already in debug mode |
 | `insta login --sessionid <id>` | cookie login from one value |
 | `insta login --cookies <header>` | cookie login from a pasted header |
@@ -314,13 +332,41 @@ insta auto dm leads.txt -t "saw your reel — open to a collab?" --limit 20
 insta auto welcome -t "thanks for following" --max 15
 insta auto unfollow --days 3 --limit 30
 insta auto engage streetphotography --count 15 -c "clean shot" --no-like
-insta auto run --interval 90
 insta auto state
 ```
 
 `auto reply` answers each incoming message once and remembers item ids in
 `auto-state.json`. `auto welcome` diffs the follower list against the last snapshot.
 `auto unfollow` only touches accounts this CLI followed, older than `--days`.
+
+### Autopilot — everything at once, continuously
+
+```bash
+insta auto run \
+  -k "price,link,shipping" -r "sent you the details" -r "check requests" \
+  --engage streetphotography,portrait \
+  --comment "clean frame" \
+  --reels-count 12 --like-chance 0.15 \
+  --unfollow-days 3
+```
+
+Each loop runs on its own cadence, in one process: replies every `--interval` seconds,
+welcome DM every 15m, hashtag engagement every 30m, story viewing every 20m, reels
+watching every 45m, unfollow sweep every 6h. A failing loop backs off exponentially and
+the others keep running — no single error parks the daemon. `--once` runs every due loop
+once and exits (good for cron/Termux:Boot). `--no-stories` / `--no-reels` drop loops.
+
+Cadence and limits live in config, so a bare `insta auto run` picks them up:
+
+```bash
+insta config set auto.replies='["sent you the details","check requests"]'
+insta config set auto.keywords='["price","link"]'
+insta config set auto.engageTags='["streetphotography"]'
+insta config set auto.welcomeMessage="thanks for following"
+insta config set auto.reelsCount=12
+insta config set auto.unfollowDays=3
+insta auto run
+```
 
 ## Reporting
 
@@ -390,8 +436,9 @@ npm test
 
 Offline suite: shortcode↔pk decoding, ffmpeg mp4/cover/duration path, reel publish
 injection (`product_type=reels`, `music_params`), story audience handling, cookie→client
-state conversion, session file round-trip through disk, pacing, dry-run guards, config
-nesting. No account and no browser needed. CI runs the same suite on Node 20/22.
+state conversion, session file round-trip through disk, browser cookie parsing,
+`enc_password` envelope, web-login guards, autopilot defaults, pacing, dry-run guards,
+config nesting. No account and no browser needed. CI runs the same suite on Node 20/22.
 
 ## Limits and honest notes
 

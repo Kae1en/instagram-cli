@@ -153,9 +153,25 @@ async function readCookies(page) {
   }
 }
 
-async function waitForLogin(page, { timeoutMs = COOKIE_WAIT_MS, quiet = false } = {}) {
+const TWO_FACTOR_SELECTORS = [
+  'input[name="verificationCode"]',
+  'input[name="security_code"]',
+  'input[autocomplete="one-time-code"]',
+  'input[aria-label*="code" i]',
+];
+
+const CHECKPOINT_HINT =
+  'instagram wants a checkpoint. finish it in the browser window (code from email/sms, "this was me") — waiting.';
+
+// Polls cookies, but also drives 2FA: when the code field shows up the terminal
+// asks for the code and types it into the page. Checkpoints are left to the human
+// in the same window; nothing is retried blind.
+async function waitForLogin(page, { timeoutMs = COOKIE_WAIT_MS, quiet = false, askCode = null } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastNotice = 0;
+  let codeRequested = false;
+  let checkpointAnnounced = false;
+
   while (Date.now() < deadline) {
     const cookies = await readCookies(page).catch(() => []);
     const sessionid = cookies.find((cookie) => cookie.name === 'sessionid' && cookie.value);
@@ -165,7 +181,30 @@ async function waitForLogin(page, { timeoutMs = COOKIE_WAIT_MS, quiet = false } 
       await sleep(1500);
       return pickSessionCookies(await readCookies(page).catch(() => cookies));
     }
-    if (!quiet && Date.now() - lastNotice > 15000) {
+
+    const url = page.url?.() || '';
+
+    if (!checkpointAnnounced && /checkpoint|challenge/i.test(url)) {
+      checkpointAnnounced = true;
+      say.warn(CHECKPOINT_HINT);
+    }
+
+    if (askCode && !codeRequested) {
+      const field = await findFirst(page, TWO_FACTOR_SELECTORS);
+      if (field) {
+        codeRequested = true;
+        say.head('2FA required');
+        const code = await askCode().catch(() => null);
+        if (code) {
+          await page.click(field).catch(() => {});
+          await page.type(field, String(code).trim(), { delay: 40 }).catch(() => {});
+          await submitForm(page);
+          say.dim('code submitted — waiting for the session');
+        }
+      }
+    }
+
+    if (!quiet && Date.now() - lastNotice > 20000) {
       lastNotice = Date.now();
       say.dim('still waiting for the login to finish in the browser…');
     }
@@ -174,8 +213,41 @@ async function waitForLogin(page, { timeoutMs = COOKIE_WAIT_MS, quiet = false } 
   throw new Error('timed out waiting for a login in the browser');
 }
 
+async function findFirst(page, selectors) {
+  for (const selector of selectors) {
+    const handle = await page.$(selector).catch(() => null);
+    if (handle) {
+      const visible = await handle.isVisible?.().catch(() => true);
+      if (visible !== false) return selector;
+    }
+  }
+  return null;
+}
+
+async function submitForm(page) {
+  const selectors = [
+    'button[type="submit"]',
+    'div[role="button"][tabindex="0"]',
+    'button:not([disabled])',
+  ];
+  for (const selector of selectors) {
+    const buttons = await page.$$(selector).catch(() => []);
+    for (const button of buttons) {
+      const text = (await button.evaluate((el) => el.textContent || '').catch(() => '')).toLowerCase();
+      const visible = await button.isVisible?.().catch(() => true);
+      if (visible === false) continue;
+      if (!text || /log ?in|next|confirm|continue|submit|verify/.test(text)) {
+        await button.click().catch(() => {});
+        return true;
+      }
+    }
+  }
+  await page.keyboard.press('Enter').catch(() => {});
+  return false;
+}
+
 // Launches a private chrome profile, lets the human log in, harvests the cookies.
-async function loginWithBrowser({ keepOpen = false, timeoutMs = COOKIE_WAIT_MS } = {}) {
+async function loginWithBrowser({ keepOpen = false, timeoutMs = COOKIE_WAIT_MS, identifier, password, askCode } = {}) {
   const binary = findChrome();
   if (!binary) {
     throw new Error(
@@ -202,9 +274,18 @@ async function loginWithBrowser({ keepOpen = false, timeoutMs = COOKIE_WAIT_MS }
     const page = await browser.newPage();
     await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
     await page.bringToFront().catch(() => {});
-    say.head('log in in the window that just opened');
-    say.dim('password, 2FA, checkpoint — anything instagram asks. the cli never sees the password.');
-    const cookies = await waitForLogin(page, { timeoutMs });
+    await ensureLoginForm(page);
+
+    const filled = await fillLogin(page, { identifier, password });
+    if (filled.includes('password')) {
+      say.ok(`submitted ${identifier} with the password — no typing needed`);
+    } else if (filled.includes('username')) {
+      say.dim(`filled in ${identifier} — type the password in that window`);
+    } else {
+      say.head('log in in the window that just opened');
+    }
+    if (!password) say.dim('password, 2FA, checkpoint — anything instagram asks.');
+    const cookies = await waitForLogin(page, { timeoutMs, askCode });
     return { cookies, browser, page, port, keepOpen };
   } finally {
     if (!keepOpen) {
@@ -219,7 +300,7 @@ async function loginWithBrowser({ keepOpen = false, timeoutMs = COOKIE_WAIT_MS }
 }
 
 // Uses a browser the user already started with --remote-debugging-port.
-async function loginWithAttachedBrowser({ port = 9222, timeoutMs = COOKIE_WAIT_MS } = {}) {
+async function loginWithAttachedBrowser({ port = 9222, timeoutMs = COOKIE_WAIT_MS, identifier, password, askCode } = {}) {
   const puppeteer = require('puppeteer-core');
   const ready = await waitForEndpoint(port, 4000);
   if (!ready) {
@@ -237,8 +318,10 @@ async function loginWithAttachedBrowser({ port = 9222, timeoutMs = COOKIE_WAIT_M
       return { cookies: existing, browser, page, port, attached: true };
     }
     await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-    say.head('log in in that browser tab');
-    const cookies = await waitForLogin(page, { timeoutMs });
+    await ensureLoginForm(page);
+    const filled = await fillLogin(page, { identifier, password });
+    if (!filled.length) say.head('log in in that browser tab');
+    const cookies = await waitForLogin(page, { timeoutMs, askCode });
     return { cookies, browser, page, port, attached: true };
   } finally {
     await browser.disconnect().catch(() => {});
@@ -278,6 +361,161 @@ async function applyCookies(ig, cookies) {
   const userId = ig.state.cookieUserId;
   if (!userId) throw new Error('cookies do not contain ds_user_id — did the login finish?');
   return { userId, cookies: cookies.length };
+}
+
+
+function encPassword(password) {
+  // instagram's web login expects this exact envelope, not the raw password.
+  return `#PWD_INSTAGRAM_BROWSER:0:${Math.floor(Date.now() / 1000)}:${password}`;
+}
+
+function parseSetCookie(line) {
+  const [pair, ...attrs] = String(line).split(';');
+  const index = pair.indexOf('=');
+  if (index === -1) return null;
+  const cookie = { name: pair.slice(0, index).trim(), value: pair.slice(index + 1).trim(), domain: '.instagram.com' };
+  for (const attr of attrs) {
+    const [key, ...rest] = attr.trim().split('=');
+    const value = rest.join('=');
+    if (/^domain$/i.test(key) && value) cookie.domain = value.startsWith('.') ? value : `.${value}`;
+    if (/^secure$/i.test(key)) cookie.secure = true;
+  }
+  return cookie.name ? cookie : null;
+}
+
+function extractSetCookies(headers) {
+  const lines = headers.getSetCookie?.() || [];
+  return lines.map(parseSetCookie).filter(Boolean);
+}
+
+async function webLogin({ identifier, password, onTwoFactor }) {
+  if (!identifier || !password) throw new Error('username/email and password required');
+
+  const headers = { 'user-agent': WEB_UA };
+  const home = await fetch('https://www.instagram.com/accounts/login/', { headers });
+  const homeCookies = extractSetCookies(home.headers);
+  const cookieHeader = homeCookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
+  const csrf = homeCookies.find((cookie) => cookie.name === 'csrftoken')?.value || '';
+
+  const baseHeaders = {
+    'user-agent': WEB_UA,
+    'content-type': 'application/x-www-form-urlencoded',
+    'x-csrftoken': csrf,
+    'x-ig-app-id': APP_ID,
+    'x-requested-with': 'XMLHttpRequest',
+    'x-instagram-ajax': '1',
+    referer: 'https://www.instagram.com/accounts/login/',
+    origin: 'https://www.instagram.com',
+    cookie: cookieHeader,
+  };
+
+  const post = async (url, form) => {
+    const response = await fetch(`https://www.instagram.com${url}`, {
+      method: 'POST',
+      headers: baseHeaders,
+      body: new URLSearchParams(form).toString(),
+    });
+    const body = await response.json().catch(() => ({}));
+    return { status: response.status, body, cookies: extractSetCookies(response.headers) };
+  };
+
+  const attempt = await post('/api/v1/web/accounts/login/ajax/', {
+    username: identifier,
+    enc_password: encPassword(password),
+    queryParams: '{}',
+    optIntoOneTap: 'false',
+    stopDeletionNonce: '',
+    trustedDeviceRecords: '[]',
+    _csrftoken: csrf,
+  });
+
+  const body = attempt.body || {};
+  if (body.two_factor_required) {
+    const info = body.two_factor_info || {};
+    const identifierToken = info.two_factor_identifier;
+    if (!identifierToken) throw new Error('2FA required but no identifier returned');
+    const code = onTwoFactor ? await onTwoFactor(info) : null;
+    if (!code) throw new Error('2FA code required — rerun with a terminal or use --browser');
+    const second = await post('/api/v1/web/accounts/two_factor_login/ajax/', {
+      username: info.username || identifier,
+      verification_code: code,
+      two_factor_identifier: identifierToken,
+      trust_this_device: '1',
+      _csrftoken: csrf,
+    });
+    if (!second.body?.authenticated && !second.body?.logged_in_user) {
+      throw new Error(second.body?.message || '2FA verification failed');
+    }
+    return {
+      cookies: [...homeCookies, ...attempt.cookies, ...second.cookies],
+      user: second.body.logged_in_user || attempt.body.logged_in_user || { username: identifier },
+    };
+  }
+
+  if (body.checkpoint_url || body.message === 'challenge_required') {
+    throw new Error('checkpoint required for this login — use: insta login --browser');
+  }
+  if (body.authenticated && (body.user || body.logged_in_user)) {
+    return {
+      cookies: [...homeCookies, ...attempt.cookies],
+      user: body.logged_in_user || body.user || { username: identifier },
+    };
+  }
+
+  const reason = body.message || (body.authenticated === false ? 'authentication failed' : `login rejected (${attempt.status})`);
+  throw new Error(reason);
+}
+
+// Fills handle/email and password, then submits. Returns which fields it filled.
+async function fillLogin(page, { identifier, password } = {}) {
+  const filled = [];
+  if (identifier) {
+    const userField = await findFirst(page, [
+      'input[name="username"]',
+      'input[name="email"]',
+      'input[aria-label*="username" i]',
+      'input[aria-label*="email" i]',
+      'input[type="text"]',
+    ]);
+    if (userField) {
+      await page.click(userField).catch(() => {});
+      await page.type(userField, identifier, { delay: 35 }).catch(() => {});
+      filled.push('username');
+    }
+  }
+  if (password) {
+    const passField = await findFirst(page, ['input[name="password"]', 'input[type="password"]']);
+    if (passField) {
+      await page.click(passField).catch(() => {});
+      await page.type(passField, password, { delay: 35 }).catch(() => {});
+      filled.push('password');
+    }
+  }
+  if (filled.length === 2) {
+    await sleep(400);
+    await submitForm(page);
+  }
+  return filled;
+}
+
+// Login page can render as a modal on the feed; click through if the form is absent.
+async function ensureLoginForm(page) {
+  if (await findFirst(page, ['input[name="username"]', 'input[name="password"]'])) return true;
+  await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  await sleep(1200);
+  if (await findFirst(page, ['input[name="username"]', 'input[name="password"]'])) return true;
+  for (const selector of ['a[href*="login"]', 'button']) {
+    const elements = await page.$$(selector).catch(() => []);
+    for (const element of elements) {
+      const text = (await element.evaluate((el) => el.textContent || '').catch(() => '')).toLowerCase();
+      if (/log ?in|sign ?in/.test(text)) {
+        await element.click().catch(() => {});
+        await sleep(1500);
+        if (await findFirst(page, ['input[name="username"]', 'input[name="password"]'])) return true;
+      }
+    }
+  }
+  return false;
 }
 
 // sessionid alone is enough: pulls csrftoken from the homepage and the pk from
@@ -333,9 +571,15 @@ module.exports = {
   launchChrome,
   readCookies,
   waitForLogin,
+  fillLogin,
+  ensureLoginForm,
+  submitForm,
   loginWithBrowser,
   loginWithAttachedBrowser,
   parseCookieHeader,
+  encPassword,
+  extractSetCookies,
+  webLogin,
   resolveSessionid,
   applyCookies,
   sessionidCookies,
