@@ -39,12 +39,15 @@ flag form, for scripts and cron.
 ## 1. First run
 
 ```bash
-git clone https://github.com/Kae1en/instagram-cli.git
-cd instagram-cli
-npm install
-npm link
+curl -fsSL https://raw.githubusercontent.com/Kae1en/instagram-cli/main/install.sh | sh
 insta login -u YOURNAME
 insta status
+```
+
+No clone is needed. The direct npm alternative is:
+
+```bash
+npm install --global https://github.com/Kae1en/instagram-cli/archive/refs/heads/main.tar.gz
 ```
 
 `insta login` prompts for the password, handles 2FA, and writes
@@ -379,14 +382,13 @@ insta safety --no-auto-challenge
 insta unlock
 ```
 
-**Session dies mid-run.** With credentials remembered, nothing stops:
+**Session dies mid-run.** Password logins remember credentials automatically:
 
 ```bash
-insta login -u you@mail.com -p 'secret' --remember
+insta login -u you@mail.com -p 'secret'
 ```
 
-Without `--remember`, session loss still tells you to log in. The flag stores the
-credentials in `session.json` at mode `0600` in plain text, so only use it on a device
+Cookie-only sessions still ask you to log in again. The password is stored in `session.json` at mode `0600` in plain text, so only use it on a device
 you control.
 
 **A bad hour, then back to normal.** `insta doctor --reset` clears cooldowns and rate
@@ -422,7 +424,7 @@ insta doctor
 | map shows `blocked` everywhere | session dead | `insta login --browser` again |
 | `challenge required` | instagram threw a checkpoint | `insta unlock`, or approve in the app and retry |
 | `rate limited` and it will not clear | cooldown ledger | `insta doctor` then `insta doctor --reset` |
-| `session expired` mid-run | cookies died | `insta login --remember`, then the run re-auths itself |
+| `session expired` mid-run | cookies died | password logins re-auth automatically; cookie logins need `insta login` |
 | everything blocked at once | IP is burnt | `insta safety --proxy "socks5://a:1080,socks5://b:1080"` |
 | `cooldown ... left` | a 429 was recorded | let it run, or `insta doctor --reset` |
 | `challenge is a captcha` | solver cannot type an image | `insta login --browser`, clear it in the window |

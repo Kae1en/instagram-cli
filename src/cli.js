@@ -88,15 +88,16 @@ function buildProgram() {
     .option('--keep-open', 'leave the browser window open after capture')
     .option('--sessionid <id>', 'log in with a sessionid cookie')
     .option('--cookies <header>', 'paste a cookie header from devtools')
-    .option('--remember', 'store the credentials (0600) so a dead session re-auths itself')
+    .option('--remember', 'store the credentials (0600); supplied passwords are saved by default')
     .option('--no-map', 'skip the capability map after login')
     .action(async (options) => {
       const browser = require('./browser');
       const capability = require('./capability');
       let user;
       let ig;
-      // A plain `insta login -u x` uses the browser when one exists: real web login,
-      // no mobile device registration, far fewer checkpoints. --no-browser forces API.
+      let captured = null;
+      let authMethod = 'password';
+      // Browser by default when Chrome exists. --api forces the web/API login route.
       const wantsBrowser =
         options.browser ||
         (!options.api && !options.cookies && !options.sessionid && Boolean(browser.findChrome()));
@@ -111,7 +112,6 @@ function buildProgram() {
           password = await client.askSecret(`password for ${options.username || field}: `);
         }
         const askCode = () => client.ask('2FA code from the app: ');
-        let captured = null;
         try {
           captured = options.attach
             ? await browser.loginWithAttachedBrowser({
@@ -162,23 +162,21 @@ function buildProgram() {
         ig = result.ig;
       }
 
-      if (options.remember && options.username) {
-        const pass = options.password || process.env.INSTA_PASSWORD;
-        if (pass) {
-          client.rememberCredentials({ username: options.username, password: pass });
-          say.dim('credentials saved — a dead session will re-authenticate on its own');
-        } else {
-          say.warn('--remember needs -p or $INSTA_PASSWORD; nothing stored');
-        }
+      const pass = options.password || process.env.INSTA_PASSWORD;
+      if (pass && options.username) {
+        client.rememberCredentials({ username: options.username, password: pass });
+        say.dim('credentials saved — a dead session will re-authenticate on its own');
+      } else if (options.remember) {
+        say.warn('--remember needs -p or $INSTA_PASSWORD; nothing stored');
       }
 
+      if (options.sessionid) authMethod = 'sessionid';
+      else if (options.cookies) authMethod = 'cookies';
+      else if (options.attach) authMethod = 'attach';
+      else if (wantsBrowser) authMethod = captured ? 'browser' : 'web';
+
       say.ok(`logged in as @${user.username}`);
-      out({
-        ok: true,
-        username: user.username,
-        method: options.sessionid ? 'sessionid' : options.cookies ? 'cookies' : options.attach ? 'attach' : wantsBrowser ? 'browser' : 'password',
-        session: PATHS.session,
-      });
+      out({ ok: true, username: user.username, method: authMethod, session: PATHS.session });
 
       if (options.map !== false) {
         say.info('mapping endpoints…');
@@ -234,9 +232,6 @@ function buildProgram() {
           if (options.reset) {
             await ig.challenge.reset().catch(() => null);
           }
-          if (options.review) {
-            await withClient(() => Promise.resolve(null), { requireSession: true }).catch(() => {});
-          }
           let step = null;
           if (options.review) {
             step = await ig.challenge.deltaLoginReview('1');
@@ -289,7 +284,7 @@ function buildProgram() {
       checks.push({
         check: 'credentials',
         state: require('./config').loadSession()?.auth ? 'remembered' : 'not stored',
-        detail: require('./config').loadSession()?.auth ? 'auto re-auth on session loss' : 'login --remember to enable',
+        detail: require('./config').loadSession()?.auth ? 'auto re-auth on session loss' : 'log in with a password to enable',
       });
 
       const ledger = resilience.report();

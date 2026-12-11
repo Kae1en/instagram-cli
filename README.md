@@ -46,29 +46,37 @@ know exactly what the account can reach.
 
 ## Install
 
-### Anywhere (Linux, macOS, Windows, Termux)
+### One command, no repository clone (Linux, macOS, Termux)
 
 ```bash
-git clone https://github.com/Kae1en/instagram-cli.git
-cd instagram-cli
-npm install
-npm link          # puts `insta` on PATH
+curl -fsSL https://raw.githubusercontent.com/Kae1en/instagram-cli/main/install.sh | sh
 ```
 
-Without `npm link`, run `node ./bin/insta.js <command>` from the repo.
+The installer checks Node and ffmpeg, downloads the package, installs `insta`
+globally, and verifies the command. **Git is not required.**
 
-### Termux (Android)
+If that URL is blocked, install directly with npm instead:
 
 ```bash
-pkg install nodejs-lts git ffmpeg
-git clone https://github.com/Kae1en/instagram-cli.git
-cd instagram-cli
-npm install
-npm link
+npm install --global https://github.com/Kae1en/instagram-cli/archive/refs/heads/main.tar.gz
+insta
 ```
 
-`ffmpeg` is required for video conversion and cover frames. Photos and videos that are
-already JPEG/MP4 pass through untouched.
+Termux prerequisites:
+
+```bash
+pkg install nodejs-lts curl ffmpeg
+```
+
+Already downloaded a ZIP/tarball in a browser? Extract it, enter the folder with
+`package.json`, and run:
+
+```bash
+npm install --global --install-links .
+```
+
+The extracted folder can be deleted afterward. All installation routes end with
+`insta --version` and `insta`.
 
 ### Requirements
 
@@ -450,12 +458,12 @@ device string, id, uuid, phone id, ad id and build per account, and every login 
 them. A session that looks like the same phone gets challenged far less than one that
 looks brand new.
 
-**Silent re-auth.** `insta login --remember` stores the credentials in the session file
-(mode `0600`) so a dead session re-authenticates and the command continues. Without it,
+**Silent re-auth.** a password login stores the credentials in the session file
+(mode `0600`) so a dead session re-authenticates and the command continues. With cookie-only login,
 session loss still says `run: insta login`.
 
 ```bash
-insta login -u you@mail.com -p 'secret' --remember
+insta login -u you@mail.com -p 'secret'
 insta safety --retries 5 --cooldown 5 --max-cooldown 30
 ```
 

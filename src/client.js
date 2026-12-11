@@ -43,6 +43,7 @@ async function askSecret(question) {
 }
 
 function buildClient(config = loadConfig()) {
+  if (createClient) return createClient(config);
   const ig = new IgApiClient();
   // Proxy comes from the pool when one is configured, otherwise the single proxy.
   resilience.applyProxy(ig, config);
@@ -57,6 +58,13 @@ function registerErrorChannels(ig) {
     if (channel?.subscribe) channel.subscribe({ next: () => {}, error: () => {} });
   }
 }
+
+// Test seam only; all callers still receive a fully configured client.
+function setClientFactory(factory) {
+  createClient = factory;
+}
+
+let createClient = null;
 
 function restoreSession(ig) {
   const session = loadSession();
@@ -137,16 +145,18 @@ async function reauthenticate(config = loadConfig()) {
 
 async function login({ username, password, config = loadConfig() }) {
   if (!username) throw new Error('username or email required: insta login -u <username|email>');
-  // Email identifiers go through the web endpoint; the mobile endpoint only takes handles.
-  if (String(username).includes('@')) {
-    return loginWithWeb({ identifier: username, password, config });
-  }
   const ig = buildClient(config);
   resilience.generateDevice(ig, username);
 
   let pass = password || process.env.INSTA_PASSWORD;
   if (!pass) pass = await askSecret(`password for ${username}: `);
   if (!pass) throw new Error('password required');
+
+  // Emails go straight to the web endpoint. Handles try mobile first, but fall
+  // through on checkpoint/device friction so the same terminal flow continues.
+  if (String(username).includes('@')) {
+    return loginWithWeb({ identifier: username, password: pass, config });
+  }
 
   await ig.simulate.preLoginFlow().catch(() => {});
   let result;
@@ -168,16 +178,13 @@ async function login({ username, password, config = loadConfig() }) {
         trustThisDevice: '1',
       });
     } else if (err instanceof IgCheckpointError) {
-      await persistSession(ig, username);
-      throw new Error(
-        'checkpoint required. Approve the login in the Instagram app or browser, then run: insta verify -u ' +
-          username,
-      );
+      say.warn('mobile login hit a checkpoint — trying the web login');
+      return loginWithWeb({ identifier: username, password: pass, config });
     } else if (err instanceof IgLoginBadPasswordError) {
       throw new Error('bad password');
     } else if (err instanceof IgLoginInvalidUserError) {
       // Handle rejected — could be an email, a renamed account, or a typo. Try web.
-      return loginWithWeb({ identifier: username, password, config });
+      return loginWithWeb({ identifier: username, password: pass, config });
     } else {
       throw err;
     }
@@ -348,6 +355,7 @@ module.exports = {
   ask,
   askSecret,
   buildClient,
+  setClientFactory,
   login,
   loginWithCookies,
   rememberCredentials,

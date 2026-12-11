@@ -251,7 +251,7 @@ async function loginWithBrowser({ keepOpen = false, timeoutMs = COOKIE_WAIT_MS, 
   const binary = findChrome();
   if (!binary) {
     throw new Error(
-      'no chrome/chromium found — install one (termux: pkg install chromium) or set CHROME_PATH, or use: insta login --sessionid <id>',
+      'no chrome/chromium found — install one (termux: pkg install chromium) or set CHROME_PATH; the CLI will try the web login instead',
     );
   }
   const puppeteer = require('puppeteer-core');
