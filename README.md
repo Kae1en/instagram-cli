@@ -233,6 +233,33 @@ Where each refusal leads:
 `--sessionid` takes one value: it fetches `csrftoken` from the homepage and the user id
 from the web `current_user` endpoint, so you do not have to hunt for three cookies.
 
+### The Android app login (CAA)
+
+Instagram has closed the legacy password endpoint for modern accounts — it answers
+"your version of Instagram is out of date" for any identity. `insta` therefore announces a
+current app (449.0.0.52.84 on Android 14) and, when the legacy route is refused, switches
+to the app's own Bloks login flow: a real device identity, an attestation nonce, password
+encryption, then the credentials. 2FA and profile-code screens are walked in the same
+terminal.
+
+```bash
+insta login -u yourname -p 'secret'   # switches automatically when needed
+insta login --caa -u yourname         # force the app flow
+insta login --caa --sms -u yourname   # ask instagram for the code by SMS
+```
+
+### Authenticator-app 2FA
+
+```bash
+insta totp --secret JBSWY3DPEHPK3PXP   # save the base32 secret once (0600)
+insta totp                             # print the current code and how long it lasts
+insta totp --show                      # is a secret stored?
+```
+
+With a secret saved (`totpSecret` in config, or `$INSTA_TOTP_SECRET`), TOTP prompts are
+answered automatically and the login finishes without a pause. SMS codes and 8-digit
+backup codes are still asked for in the terminal.
+
 After a successful login the CLI runs `insta map` automatically (`--no-map` to skip):
 
 ```
@@ -262,6 +289,8 @@ includes the cookie jar and device fingerprint, so later runs look like the same
 | `insta login [-u <user\|email>] [-p <pass>]` | browser login with autofill when chrome exists |
 | `insta login --browser [--keep-open]` | force the browser route |
 | `insta login --api` | force the API/web endpoint, no browser |
+| `insta login --caa [--sms]` | force the Android app login flow (handles 2FA) |
+| `insta totp [--secret <base32>]` | authenticator codes, and save a secret for automatic 2FA |
 | `insta login --attach [--port 9222]` | reuse a Chrome already in debug mode |
 | `insta login --sessionid <id>` | cookie login from one value |
 | `insta login --cookies <header>` | cookie login from a pasted header |
@@ -279,7 +308,7 @@ Every command supports `--json` (machine output) and `--dry-run` (change nothing
 Both flags work before or after the subcommand.
 
 ```
-insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety | trace | update
+insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety | trace | totp | update
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
@@ -624,6 +653,10 @@ src/ui.js         numbered menu, prompts, hands off to real commands
 src/resilience.js retries, cooldowns, proxy pool, challenge solver, device identity
 src/pacing.js     learned per-class request spacing
 src/trace.js      request recorder, endpoint map, `insta trace`
+src/caa.js        the Android (CAA/Bloks) login flow and its HTTP/2 transport
+src/totp.js       authenticator-app codes
+src/compat.js     current app version, bloks id, Chrome UA, modern device list
+src/update.js     `insta update`: pull and install from github
 src/config.js     paths, config, session files
 src/util.js       pacing, id decoding, tables, colours
 ```

@@ -99,8 +99,66 @@ The library turns HTTP answers into typed errors; `insta` classifies them once, 
 | `Not authorized to view user` | `fatal` | reported as a private account, no retry |
 | anything else | `fatal` | surfaced with the server message |
 
-## Endpoint classes
+## Modern app identity (why the old login was refused)
 
+The published `instagram-private-api` still announces `APP_VERSION 222.0.0.13.114`, a
+2018 Chrome build and an Android 6 device sample. Instagram answers the legacy
+`POST /api/v1/accounts/login/` with `needs_upgrade` ("Your version of Instagram is out
+of date") for an identity like that, so a perfectly good password comes back refused.
+
+`src/compat.js` writes current values into the library's constants module at startup —
+the same effect as the `patch-package` patch upstream ships, without patching
+`node_modules` on install:
+
+| knob | value |
+|---|---|
+| `APP_VERSION` | `449.0.0.52.84` |
+| `APP_VERSION_CODE` | `1079242191` |
+| `BLOKS_VERSION_ID` | `799db3e387d7a21a19c72918b8698b6cd28a1516ade363792c100ed45a0f9f0b` |
+| web user agent | Chromium 131 instead of 70 |
+| device string | Android 14 (Pixel 8 / Pixel 8 Pro / S23), picked per account |
+
+`insta doctor` reports the identity that is actually in use. A saved device fingerprint
+from `devices.json` still wins over the generated one.
+
+## The Android login flow (CAA)
+
+`POST /api/v1/accounts/login/` is closed for modern accounts, so `insta login -u handle`
+falls through to the app flow when it sees `needs_upgrade` or a checkpoint, and
+`insta login --caa` forces it. Ported from `supreme-gg-gg/instagram-cli` (MIT), which in
+turn follows instagrapi:
+
+| step | request |
+|---|---|
+| 0 | `GET /api/v1/qe/sync/` — password-encryption public key |
+| 1 | `POST /graphql_www` — USDID registration (locally generated P-256 device identity) |
+| 2 | `POST /api/v1/bloks/async_action/com.bloks.www.bloks.caa.login.process_client_data_and_redirect/` — server-issued `aac` context |
+| 3 | `POST /api/v1/attestation/create_android_keystore/` — nonce for `X-IG-Attest-Params` |
+| 4 | `POST /api/v1/bloks/async_action/com.bloks.www.caa.login.oauth.token.fetch.async/` — credential preflight |
+| 5 | `POST /api/v1/bloks/async_action/com.bloks.www.bloks.caa.login.async.send_login_request/` — the login itself |
+
+The result is embedded in the Bloks action payload: `IG-Set-Authorization`, the
+`x-ig-set-www-claim` claim, and the `Set-Cookie` lines, all applied to client state. If
+instead Instagram routes to a profile-code screen or two-step verification, the CLI
+walks those screens (`ap.two_step_verification.*`, `two_step_verification.*`) and asks
+for the code in the terminal.
+
+Transport notes, both learned upstream: TLS 1.3 only, a single cipher suite, no TLS
+1.2-era extensions, over HTTP/2 — anything else and the edge answers `send_login_request`
+with an empty 429. `src/caa.js` uses `node:http2` with exactly that profile.
+
+## Authenticator codes
+
+```bash
+insta totp --secret JBSWY3DPEHPK3PXP   # save it once, 0600
+insta totp                             # print the current code and its lifetime
+```
+
+With a secret stored (`totpSecret` in config, or `$INSTA_TOTP_SECRET`), a TOTP prompt
+is answered automatically — both in the CAA flow and on the legacy 2FA path. SMS and
+8-digit backup codes still get asked for in the terminal.
+
+## Endpoint classes
 Pacing treats classes differently because Instagram does. `trace` labels every route:
 
 | class | matched routes | floor |
@@ -140,6 +198,16 @@ Two consequences worth knowing:
 - New failure shape: extend `classify()` in `src/resilience.js` and its row in the table
   above.
 - Inspecting a single command: `insta trace --clear && insta status && insta trace`.
+
+## Credits
+
+The CAA login flow, the HTTP/2 transport profile, the TOTP implementation and the
+modern app constants were ported from
+[supreme-gg-gg/instagram-cli](https://github.com/supreme-gg-gg/instagram-cli) (MIT,
+Copyright (c) 2025 Jet Chiang, James Zheng). Their source is vendored under
+`vendor/supreme-gg-gg-instagram-cli/` for reference, with the upstream LICENSE; the
+ports live in `src/caa.js`, `src/totp.js` and `src/compat.js` and are covered by
+`test/caa.js`.
 
 ## Honest limits
 

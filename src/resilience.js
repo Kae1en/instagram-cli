@@ -449,10 +449,16 @@ function applyDevice(ig, username) {
   return saved;
 }
 
-// generateDevice then immediately overwrite with the remembered identity.
+// generateDevice then immediately overwrite with the remembered identity. When
+// nothing is remembered, the generated old Android sample is replaced with a
+// current device, because a 2020-era app version is refused by the login API.
 function generateDevice(ig, username) {
   ig.state.generateDevice(username || 'insta-session');
-  return applyDevice(ig, username);
+  const compat = require('./compat');
+  compat.applyConstants();
+  const saved = applyDevice(ig, username);
+  if (!saved) compat.applyCurrentDevice(ig, username || 'insta-session');
+  return saved;
 }
 
 // --- diagnostics -------------------------------------------------------------

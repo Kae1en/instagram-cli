@@ -56,6 +56,9 @@ const DEFAULTS = {
   download: { dir: PATHS.downloads },
   location: { lat: 0, lng: 0 },
   proxy: '',
+  // Authenticator-app secret (RFC 6238, base32). When set, a TOTP 2FA prompt is
+  // answered automatically instead of waiting for a human. Env: INSTA_TOTP_SECRET.
+  totpSecret: '',
   // Keep-alive layer: retries, cooldowns, proxy pool, challenge handling.
   safety: {
     retries: 3,

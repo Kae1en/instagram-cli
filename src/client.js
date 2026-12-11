@@ -14,6 +14,9 @@ const {
 const { loadConfig, loadSession, saveSession, clearSession, PATHS } = require('./config');
 const resilience = require('./resilience');
 const trace = require('./trace');
+const compat = require('./compat');
+const caa = require('./caa');
+const totp = require('./totp');
 const browser = require('./browser');
 const { applyCookies } = browser;
 const { say, paint, out, pace } = require('./util');
@@ -49,6 +52,9 @@ function buildClient(config = loadConfig()) {
   // Proxy comes from the pool when one is configured, otherwise the single proxy.
   resilience.applyProxy(ig, config);
   if (config.locale) ig.state.language = config.locale;
+  // The bundled library still announces a 2020-era Android app; Instagram answers
+  // the legacy login with `needs_upgrade` for those. Modernise before any call.
+  compat.modernise(ig);
   registerErrorChannels(ig);
   // Every call is recorded and paced from this point on: the trace map learns
   // endpoint shapes, the pacer applies what the last run learned about limits.
@@ -147,6 +153,56 @@ async function reauthenticate(config = loadConfig()) {
   }
 }
 
+function totpSecret(config = loadConfig()) {
+  return process.env.INSTA_TOTP_SECRET || config.totpSecret || '';
+}
+
+function needsUpgrade(err) {
+  const body = err?.response?.body || {};
+  const message = String(body.message || body.error_type || err?.message || '');
+  return err?.response?.statusCode === 400 && /needs_upgrade|upgrade|out of date/i.test(message);
+}
+
+// The Android flow Instagram actually uses now: Bloks CAA, with a real device
+// identity, attestation nonce and password encryption. Handles 2FA inline, and
+// answers a TOTP prompt by itself when a secret is configured.
+async function loginWithCaa({
+  username,
+  password,
+  config = loadConfig(),
+  ask: askFor = null,
+  otpMethod,
+  quiet = false,
+} = {}) {
+  if (!username || !password) throw new Error('username and password required for the android login');
+  const ig = buildClient(config);
+  resilience.generateDevice(ig, username);
+  const flow = new caa.CaaLogin(ig);
+
+  if (!quiet) say.info('android login (CAA): device identity, attestation, credentials');
+  let result = await flow.login(username, password, { otpMethod });
+
+  for (let step = 0; result.status === 'code_required' && step < 3; step += 1) {
+    const secret = result.method === 'totp' ? totpSecret(config) : '';
+    let code = '';
+    if (secret && totp.isValidSecret(secret)) {
+      code = totp.generate(secret);
+      if (!quiet) say.dim(`authenticator code generated (${totp.secondsRemaining()}s left)`);
+    } else if (askFor) {
+      code = await askFor(result.message || 'verification code: ');
+    }
+    if (!code) throw new Error(result.message || 'verification code required');
+    result = await flow.submitCode(String(code).trim());
+  }
+
+  if (result.status !== 'success') throw new Error(result.error || 'the android login did not complete');
+
+  const me = await ig.account.currentUser();
+  resilience.rememberDevice(ig, me.username || username);
+  await persistSession(ig, me.username || username);
+  return { ig, user: me, method: 'caa' };
+}
+
 async function login({ username, password, config = loadConfig() }) {
   if (!username) throw new Error('username or email required: insta login -u <username|email>');
   const ig = buildClient(config);
@@ -173,7 +229,9 @@ async function login({ username, password, config = loadConfig() }) {
       if (!identifier) throw new Error('2FA required but identifier missing');
       const choices = info.two_factor_delivery_methods?.map((m) => `${m.contact_point}=${m.type}`).join(', ');
       if (choices) say.dim(`2FA delivery: ${choices}`);
-      const code = await ask('2FA code: ');
+      const secret = totpSecret(config);
+      const code = secret && totp.isValidSecret(secret) ? totp.generate(secret) : await ask('2FA code: ');
+      if (secret) say.dim(`authenticator code generated (${totp.secondsRemaining()}s left)`);
       result = await ig.account.twoFactorLogin({
         username,
         verificationCode: code,
@@ -181,9 +239,17 @@ async function login({ username, password, config = loadConfig() }) {
         verificationMethod: '1',
         trustThisDevice: '1',
       });
+    } else if (needsUpgrade(err)) {
+      // The legacy endpoint is closed for this account — go through the app flow.
+      say.warn('instagram wants the app login flow — switching to it');
+      return loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
     } else if (err instanceof IgCheckpointError) {
-      say.warn('mobile login hit a checkpoint — trying the web login');
-      return loginWithWeb({ identifier: username, password: pass, config });
+      try {
+        return await loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
+      } catch {
+        say.warn('app login could not complete — trying the web login');
+        return loginWithWeb({ identifier: username, password: pass, config });
+      }
     } else if (err instanceof IgLoginBadPasswordError) {
       throw new Error('bad password');
     } else if (err instanceof IgLoginInvalidUserError) {
@@ -361,7 +427,9 @@ module.exports = {
   buildClient,
   setClientFactory,
   login,
+  loginWithCaa,
   loginWithCookies,
+  totpSecret,
   rememberCredentials,
   forgetCredentials,
   reauthenticate,

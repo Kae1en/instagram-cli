@@ -84,6 +84,8 @@ function buildProgram() {
     .option('--browser', 'open a private browser, fill -u/-p, you solve 2FA/checkpoint')
     .option('--attach', 'use a chrome already started with --remote-debugging-port')
     .option('--api', 'skip the browser and use the API/web login endpoint')
+    .option('--caa', 'force the android app login flow (handles 2FA, no browser)')
+    .option('--sms', 'with --caa, ask instagram to send the 2FA code by SMS')
     .option('--port <port>', 'debug port for --attach', '9222')
     .option('--keep-open', 'leave the browser window open after capture')
     .option('--sessionid <id>', 'log in with a sessionid cookie')
@@ -157,6 +159,18 @@ function buildProgram() {
         const result = await client.loginWithCookies({ cookies, username: options.username });
         user = result.user;
         ig = result.ig;
+      } else if (options.caa) {
+        let pass = options.password || process.env.INSTA_PASSWORD;
+        if (!pass) pass = await client.askSecret(`password for ${options.username}: `);
+        const result = await client.loginWithCaa({
+          username: options.username,
+          password: pass,
+          otpMethod: options.sms ? 'sms' : 'totp',
+          ask: (message) => client.ask(`${message}\ncode: `),
+        });
+        user = result.user;
+        ig = result.ig;
+        methodOverride = 'caa';
       } else {
         try {
           const result = await client.login({ username: options.username, password: options.password });
@@ -353,6 +367,17 @@ function buildProgram() {
         state: VERSION,
         detail: 'insta update --check pulls the newest from github',
       });
+      const compat = require('./compat').report();
+      checks.push({
+        check: 'app identity',
+        state: compat.appVersion,
+        detail: `android ${compat.appVersionCode} · bloks ${compat.bloksVersionId}`,
+      });
+      checks.push({
+        check: 'authenticator 2FA',
+        state: client.totpSecret() ? 'configured' : 'codes asked in the terminal',
+        detail: 'insta totp --secret <base32> to answer automatically',
+      });
       checks.push({
         check: 'chrome',
         state: require('./browser').findChrome() ? 'found' : 'missing',
@@ -379,6 +404,32 @@ function buildProgram() {
         { label: 'DETAIL', value: (row) => row.detail },
       ]);
       if (isJson()) out(checks);
+    });
+
+  program
+    .command('totp')
+    .description('authenticator-app codes: generate one, or save the secret for automatic 2FA')
+    .option('-s, --secret <base32>', 'save this secret so 2FA is answered automatically')
+    .option('--show', 'show whether a secret is stored')
+    .action((options) => {
+      const totp = require('./totp');
+      if (options.show) {
+        const stored = loadConfig().totpSecret;
+        out({ stored: Boolean(stored), env: Boolean(process.env.INSTA_TOTP_SECRET) });
+        if (!isJson()) say.info(stored ? 'secret stored in config' : 'no secret stored');
+        return;
+      }
+      if (options.secret) {
+        if (!totp.isValidSecret(options.secret)) throw new Error('that is not a valid base32 secret');
+        setConfigPath('totpSecret', options.secret);
+        say.ok('secret saved — 2FA codes are answered automatically from now on');
+      }
+      const secret = options.secret || process.env.INSTA_TOTP_SECRET || loadConfig().totpSecret;
+      if (!secret) throw new Error('no secret yet — insta totp --secret <base32>, or export INSTA_TOTP_SECRET');
+      const code = totp.generate(secret);
+      const left = totp.secondsRemaining();
+      out({ code, secondsRemaining: left });
+      if (!isJson()) say.ok(`${code}  (${left}s left)`);
     });
 
   program

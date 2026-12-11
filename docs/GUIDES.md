@@ -96,6 +96,24 @@ checkpoint instead:
 insta verify -u YOURNAME
 ```
 
+**On 2FA.** Instagram first asks for a code. If the account uses an authenticator app,
+save the secret once and the CLI answers for you:
+
+```bash
+insta totp --secret JBSWY3DPEHPK3PXP   # base32, from the authenticator's export/setup
+insta login -u YOURNAME
+```
+
+**When the password route is refused.** Modern accounts get "your version of Instagram
+is out of date" on the old endpoint. The CLI announces a current app and switches to the
+app's own login flow automatically; force it when you want:
+
+```bash
+insta login --caa -u YOURNAME            # app flow: device identity, attestation, encryption
+insta login --caa --sms -u YOURNAME      # ask for the 2FA code by SMS instead
+insta login --sessionid <sessionid>      # no password at all — copy the cookie once
+```
+
 Check what the account looks like from the API side before you build on it:
 
 ```bash
@@ -487,6 +505,8 @@ insta doctor
 | `challenge is a captcha` | solver cannot type an image | `insta login --browser`, clear it in the window |
 | `instagram rejected the login` | password route refused, no browser | `insta login --sessionid <id>` (copy the cookie from the app/browser) |
 | `the password is wrong` on a password you know | handle/email mismatch, or the account needs a human login | try `--browser`, then `--sessionid` |
+| `instagram wants the app login flow` | the legacy endpoint is closed for this account | wait for the CAA flow to finish, or rerun with `login --caa` |
+| 2FA asked every time | no authenticator secret saved, or TOTP drift | `insta totp --secret <base32>`; codes are 6 digits, 30s |
 | `instagram flagged this action` | spam/feedback block, session alive | let the cooldown run; `insta safety` shows the widened gap |
 | everything suddenly slow | pacing learned a block | `insta safety` then `insta safety --reset-pacing` |
 | need to know what the client calls | — | `insta trace`, `insta trace --recent 20 --errors` |
