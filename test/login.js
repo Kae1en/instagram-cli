@@ -82,8 +82,37 @@ test('bad credentials do not fall through to another login route', async (t) => 
   assert.deepEqual(calls, ['web']);
 });
 
-test('login refusals are explained with the next step to take', () => {
-  assert.match(
+test('the web session carries cookies and csrf into every ajax call', async () => {
+  const calls = [];
+  const fakeFetch = async (url, options = {}) => {
+    calls.push({ url, options });
+    const setCookie =
+      calls.length === 1
+        ? ['csrftoken=abc123; Domain=.instagram.com; Path=/', 'mid=xyz; Domain=.instagram.com; Path=/']
+        : ['csrftoken=abc123; Domain=.instagram.com; Path=/'];
+    return {
+      status: 200,
+      headers: { getSetCookie: () => setCookie },
+      text: async () => JSON.stringify({ status: 'ok' }),
+    };
+  };
+
+  const session = await browser.createWebSession({ fetchImpl: fakeFetch });
+  assert.equal(session.csrf, 'abc123');
+  assert.match(session.cookieHeader(), /csrftoken=abc123/);
+
+  const result = await session.post('/api/v1/web/accounts/account_recovery_send_ajax/', { query: 'someone' });
+  assert.equal(result.status, 200);
+  const sent = calls.at(-1);
+  assert.equal(sent.options.method, 'POST');
+  assert.equal(sent.options.headers['x-csrftoken'], 'abc123');
+  assert.equal(sent.options.headers['x-ig-app-id'], '936619743392459');
+  assert.equal(sent.options.headers['x-requested-with'], 'XMLHttpRequest');
+  assert.equal(sent.options.body, 'query=someone');
+  assert.match(sent.options.headers.cookie, /csrftoken=abc123/);
+});
+
+test('login refusals are explained with the next step to take', () => {  assert.match(
     browser.loginFailure({ status: 400, body: { message: 'bad_password' } }).message,
     /password is wrong.*--sessionid/,
   );

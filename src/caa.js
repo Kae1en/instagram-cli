@@ -1086,6 +1086,105 @@ class CaaLogin {
     );
   }
 
+  // --- account recovery (forgot password) -----------------------------------
+  //
+  // The app's recovery screens are the same Bloks family as the login (~com.bloks.www.caa.ar.*).
+  // search finds the account and returns the confirmation context, the confirmation
+  // screen sends the code, submit_code carries it back — and a successful submit can
+  // embed a full login response, exactly like a password login does.
+
+  async recoverySearch(identifier) {
+    verbose('recovery: looking up the account');
+    return this.bloks('apps', 'com.bloks.www.caa.ar.search.async', {
+      client_input_params: {
+        search_query: identifier,
+        text_input_id: `${crypto.randomBytes(2).toString('hex')}:40`,
+        ig_android_qe_device_id: this.ig.state.uuid,
+        is_whatsapp_installed: 0,
+        android_build_type: 'release',
+        headers_infra_flow_id: '',
+      },
+      server_params: {
+        device_id: this.ig.state.deviceId,
+        family_device_id: this.familyDeviceId,
+        waterfall_id: this.waterfallId,
+        event_request_id: crypto.randomUUID(),
+        qe_device_id: this.ig.state.uuid,
+        offline_experiment_group: offlineExperimentGroup,
+        INTERNAL_INFRA_THEME: 'THREE_NEUTRAL_GRAY',
+        INTERNAL__latency_qpl_instance_id: Date.now(),
+        INTERNAL__latency_qpl_marker_id: latencyQplMarkerId,
+      },
+    });
+  }
+
+  // The "is this your account?" screen. Sending the code happens here.
+  recoveryAuthenticationConfirmation(contextData) {
+    return this.bloks('apps', 'com.bloks.www.caa.ar.authentication_confirmation', {
+      client_input_params: {
+        aac: this.aac,
+        family_device_id: this.familyDeviceId,
+        device_id: this.ig.state.deviceId,
+        machine_id: this.machineId,
+        is_whatsapp_installed: 0,
+      },
+      server_params: {
+        context_data: contextData,
+        INTERNAL__latency_qpl_marker_id: latencyQplMarkerId,
+        INTERNAL__latency_qpl_instance_id: Date.now(),
+        device_id: this.ig.state.uuid,
+        offline_experiment_group: offlineExperimentGroup,
+      },
+    });
+  }
+
+  recoverySendCode(contextData) {
+    return this.bloks('async_action', 'com.bloks.www.caa.ar.send_code.async', {
+      client_input_params: {
+        aac: this.aac,
+        family_device_id: this.familyDeviceId,
+        device_id: this.ig.state.deviceId,
+        machine_id: this.machineId,
+      },
+      server_params: {
+        context_data: contextData,
+        device_id: this.ig.state.uuid,
+        INTERNAL__latency_qpl_marker_id: latencyQplMarkerId,
+        INTERNAL__latency_qpl_instance_id: Date.now(),
+      },
+    });
+  }
+
+  recoveryResendCode(contextData) {
+    return this.bloks('async_action', 'com.bloks.www.caa.ar.resend_code.async', {
+      client_input_params: { aac: this.aac, device_id: this.ig.state.deviceId, machine_id: this.machineId },
+      server_params: { context_data: contextData, device_id: this.ig.state.uuid },
+    });
+  }
+
+  // The code itself. A success can embed login_response — a working session.
+  recoverySubmitCode(contextData, code) {
+    return this.bloks('async_action', 'com.bloks.www.caa.ar.submit_code.async', {
+      client_input_params: {
+        auth_secure_device_id: '',
+        aac: this.aac,
+        code: String(code),
+        family_device_id: this.familyDeviceId,
+        device_id: this.ig.state.deviceId,
+        machine_id: this.machineId,
+        block_store_machine_id: '',
+        should_trust_device: 1,
+      },
+      server_params: {
+        context_data: contextData,
+        device_id: this.ig.state.uuid,
+        INTERNAL__latency_qpl_marker_id: latencyQplMarkerId,
+        INTERNAL__latency_qpl_instance_id: Date.now(),
+        offline_experiment_group: offlineExperimentGroup,
+      },
+    });
+  }
+
   apEntrypoint(contextData) {
     return this.bloks('async_action', apEntrypoint, {
       client_input_params: {

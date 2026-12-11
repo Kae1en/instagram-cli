@@ -158,6 +158,50 @@ With a secret stored (`totpSecret` in config, or `$INSTA_TOTP_SECRET`), a TOTP p
 is answered automatically — both in the CAA flow and on the legacy 2FA path. SMS and
 8-digit backup codes still get asked for in the terminal.
 
+## Account recovery (forgot password)
+
+The recovery surface is four calls plus a password write. Every path below was read off a
+live client, and the ones a browser sends are listed beside the ones the app sends.
+
+| step | endpoint | transport |
+|---|---|---|
+| resolve the identifier | `POST /api/v1/users/lookup/` `{q, skip_recovery: 1}` → `user.username`, `can_email_reset`, `can_sms_reset`, `obfuscated_email`, `corrected_input` | mobile, unsigned |
+| send the code (web) | `POST /api/v1/web/accounts/account_recovery_send_ajax/` `{email_or_username, recaptcha_challenge_field}` → `status`, `contact_point` | signed-out web session (`csrftoken` cookie + `x-csrf`/`x-ig-app-id`) |
+| send the code (web, legacy host) | `POST /accounts/account_recovery_send_ajax/` — same fields, answer sometimes arrives as text | as above |
+| send the code (mobile) | `POST /api/v1/accounts/send_password_reset/` `{username}` → `obfuscated_email`; older: `POST /api/v1/accounts/send_recovery_flow_email/` `{query, adid, guid}` → `email_sent` | mobile, signed |
+| verify the code | `POST /api/v1/accounts/account_recovery_code_verify/` `{recover_code, recovery_handle, recovery_handle_type, device_id, guid}` → `status`, sometimes `challenge_context` | mobile, unsigned |
+| turn the code into a challenge | `POST /api/v1/accounts/account_recovery_code_login/` `{query, recover_code, source: account_recover_code, waterfall_id, phone_id}` | mobile, unsigned |
+| redeem the emailed link | `POST /api/v1/accounts/password_reset/` `{source: one_click_login_email, uidb36, token, waterfall_id, phone_id}` → `uri`, `cni`, `nonce_code`, `challenge_context` | mobile, unsigned |
+| write the password | `POST /api/v1/bloks/apps/com.instagram.challenge.navigation.take_challenge/` `{challenge_context, enc_new_password1, enc_new_password2, has_follow_up_screens, bk_client_context, bloks_versioning_id}` → `status: ok` | mobile, unsigned |
+
+Two link shapes carry the token. The long one is
+`/accounts/password/reset/confirm/?uidb36=<b36>&token=<tok>:one_click_login_email`; the
+short one is `/_n/emaillogin?uid=<b36>&token=<tok>&auto_send=0`. In both, the token is the
+part before the `:` and `source` is the part after it.
+
+The password envelope is `#PWD_INSTAGRAM:4:<ts>:<b64>` — AES-256-GCM under a session key
+sealed with Instagram's RSA key. The key pair arrives on the
+`ig-set-password-encryption-key-id` / `ig-set-password-encryption-pub-key` response headers,
+not in a body, so one `/api/v1/qe/sync/` is what makes encryption possible while logged out.
+The same string is what `accounts/change_password/` takes for a logged-in change.
+
+Context values are echoed back untouched. `challenge_context` is opaque, and the only
+success signals worth trusting are `status: ok` with `action: close` (or a
+`CHALLENGE_REDIRECTION` type). A `PASSWORD_RESET` challenge is the branch that lands on
+`take_challenge`.
+
+### The app-side screens
+
+`com.bloks.www.caa.ar.*` is the current app recovery UI, on the same Bloks transport as the
+login (`src/caa.js`). The chain is `search.async` → `authentication_confirmation` →
+`send_code.async` → `submit_code.async`, with `resend_code.async`, `sms_captcha.async`,
+`uhl.nav.async` and `auth_option_selection.async` as branches. `search` takes
+`search_query` plus a `text_input_id`; the rest carry `context_data` forward.
+
+A successful `submit_code.async` can embed a full `login_response` (with `IG-Set-Authorization`
+and the `sessionid` cookie) inside `layout.bloks_payload.action`. When that happens the
+account is logged in and no password is written — the CLI saves the session instead.
+
 ## Endpoint classes
 Pacing treats classes differently because Instagram does. `trace` labels every route:
 

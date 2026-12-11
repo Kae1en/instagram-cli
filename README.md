@@ -260,6 +260,27 @@ With a secret saved (`totpSecret` in config, or `$INSTA_TOTP_SECRET`), TOTP prom
 answered automatically and the login finishes without a pause. SMS codes and 8-digit
 backup codes are still asked for in the terminal.
 
+### Forgot password
+
+The recovery flow runs entirely in the terminal — no browser, no app:
+
+```bash
+insta recover --lookup you@mail.com        # who is this? username, channels, masked contact
+insta recover yourname                     # send a code, then it asks for the code and a new password
+insta recover yourname --code 123456       # one step, when you already have the code
+insta recover --link 'https://instagram.com/accounts/password/reset/confirm/?uidb36=…&token=…'
+insta recover --token <tok> --uidb36 <b36> --password '<new>'
+```
+
+It resolves the identifier (`users/lookup`), requests the code through the signed-out web
+endpoint and falls back to the mobile one when that is refused, verifies the code, then
+writes the new password through the challenge endpoint with a real
+`#PWD_INSTAGRAM:4:` envelope. When the app-side recovery screens answer with a live
+session instead of a challenge, the session is saved and `insta login` is not needed.
+
+`--web`, `--app` and `--caa` force a transport. Failures name the next step:
+`no users found`, `rate limited`, `invalid code`, `password refused`.
+
 After a successful login the CLI runs `insta map` automatically (`--no-map` to skip):
 
 ```
@@ -291,6 +312,8 @@ includes the cookie jar and device fingerprint, so later runs look like the same
 | `insta login --api` | force the API/web endpoint, no browser |
 | `insta login --caa [--sms]` | force the Android app login flow (handles 2FA) |
 | `insta totp [--secret <base32>]` | authenticator codes, and save a secret for automatic 2FA |
+| `insta recover [query] [--code] [--password] [--link]` | forgot-password flow, end to end |
+| `insta recover --lookup <email\|phone\|user>` | resolve an identifier to a username and its reset channels |
 | `insta login --attach [--port 9222]` | reuse a Chrome already in debug mode |
 | `insta login --sessionid <id>` | cookie login from one value |
 | `insta login --cookies <header>` | cookie login from a pasted header |

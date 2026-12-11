@@ -1,6 +1,6 @@
 {
   "name": "instagram-cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Terminal client for Instagram: uploads, reels, stories, DMs, automation, downloads, scheduling",
   "bin": {
     "insta": "./bin/insta.js"
@@ -12,7 +12,7 @@
   },
   "scripts": {
     "start": "node ./bin/insta.js",
-    "test": "node --test test/smoke.js test/resilience.js test/login.js test/ui.js test/trace.js test/pacing.js test/update.js test/caa.js"
+    "test": "node --test test/smoke.js test/resilience.js test/login.js test/ui.js test/trace.js test/pacing.js test/update.js test/caa.js test/recovery.js"
   },
   "dependencies": {
     "commander": "^15.1.0",

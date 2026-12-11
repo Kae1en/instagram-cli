@@ -407,6 +407,99 @@ function buildProgram() {
     });
 
   program
+    .command('recover [query]')
+    .description('forgot password: request a code, hand it back, set a new password')
+    .option('-c, --code <code>', 'the code from the email or SMS (skips the prompt)')
+    .option('-p, --password <password>', 'the new password (else prompted twice)')
+    .option('-l, --link <url>', 'the link from the reset email (skips the code step)')
+    .option('--token <token>', 'with --uidb36, the token alone from the link')
+    .option('--uidb36 <value>', 'the uidb36 from the link, when passed with --token')
+    .option('--web', 'force the web endpoint for sending the code')
+    .option('--app', 'force the mobile endpoint for sending the code')
+    .option('--caa', 'force the app recovery screens (com.bloks.www.caa.ar.*)')
+    .option('--lookup', 'only resolve the identifier: username, channels, masked contact')
+    .action(async (query, options) => {
+      const recovery = require('./recovery');
+      const config = loadConfig();
+      const quiet = isJson();
+      const ig = client.buildClient(config);
+
+      if (options.lookup) {
+        if (!query) throw new Error('recover --lookup needs a username, email or phone');
+        const found = await recovery.lookup({ ig, query });
+        out({ identity: found.identity, contact: recovery.contacts(found.body) });
+        if (!isJson()) {
+          const who = found.identity;
+          say.info(who.username ? `@${who.username}${who.fullName ? ` — ${who.fullName}` : ''}` : 'no account matched');
+          if (who.email) say.dim(`email: ${who.email}`);
+          if (who.phone) say.dim(`phone: ${who.phone}`);
+          if (who.canEmail !== undefined) say.dim(`email reset: ${who.canEmail ? 'yes' : 'no'} · sms reset: ${who.canSms ? 'yes' : 'no'}`);
+          if (who.corrected && who.corrected !== query) say.dim(`instagram corrected the input to ${who.corrected}`);
+        }
+        return;
+      }
+
+      const transport = options.caa ? 'caa' : options.web ? 'web' : options.app ? 'app' : 'auto';
+      const link = options.link || (options.token ? { token: options.token, uidb36: options.uidb36 || '' } : null);
+
+      if (isDryRun()) {
+        // Recovery sends real codes and rewrites a real password — dry run stops here.
+        out({
+          dryRun: true,
+          query: query || null,
+          transport,
+          link: Boolean(link),
+          code: Boolean(options.code),
+          password: Boolean(options.password),
+        });
+        if (!isJson()) say.warn(`dry run — would start recovery for ${query || 'the linked account'} over ${transport}`);
+        return;
+      }
+
+      const result = await recovery.recover({
+        ig,
+        query,
+        code: options.code,
+        password: options.password,
+        link,
+        transport,
+        quiet,
+        ask: async (message) => {
+          if (/password/i.test(message)) {
+            const first = await client.askSecret(message);
+            if (first !== undefined && first !== null && first !== '') return first;
+            return client.ask(message);
+          }
+          return client.ask(message);
+        },
+      });
+
+      if (result.status === 'password_set') {
+        if (!isJson()) say.ok('the new password is live — insta login -u <handle> -p \'<new password>\'');
+        out(result);
+        return;
+      }
+      if (result.status === 'session') {
+        // A successful app-side code submit can hand back a working session; keep it.
+        await client.persistSession(ig, result.session?.loginResponse?.logged_in_user?.username || query);
+        if (!isJson()) say.ok('the code logged the account in — session saved');
+        out({ status: 'session', method: result.method });
+        return;
+      }
+      if (result.status === 'code_required') {
+        out(result);
+        if (!isJson()) {
+          say.warn(result.message || `a code is needed — run: insta recover ${query || ''} --code <code>`);
+          if (result.challengeContext) say.dim('pass --password too, and the new password is set in one step');
+        }
+        process.exitCode = 2;
+        return;
+      }
+      out(result);
+      throw new Error(result.message || 'recovery did not complete');
+    });
+
+  program
     .command('totp')
     .description('authenticator-app codes: generate one, or save the secret for automatic 2FA')
     .option('-s, --secret <base32>', 'save this secret so 2FA is answered automatically')

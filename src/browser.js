@@ -364,6 +364,75 @@ async function applyCookies(ig, cookies) {
 }
 
 
+// A tiny web session for the logged-out endpoints (password recovery, lookups):
+// grab the home page for cookies and csrftoken, then POST form bodies with the
+// header set instagram.com expects from its own front-end.
+async function createWebSession({ fetchImpl = fetch, userAgent = WEB_UA, home = LOGIN_URL } = {}) {
+  const first = await fetchImpl(home, { headers: { 'user-agent': userAgent } });
+  let cookies = extractSetCookies(first.headers);
+  let csrf = cookies.find((cookie) => cookie.name === 'csrftoken')?.value || '';
+
+  const cookieHeader = () => cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
+  const absorb = (incoming) => {
+    for (const cookie of incoming) {
+      const index = cookies.findIndex((existing) => existing.name === cookie.name);
+      if (index === -1) cookies.push(cookie);
+      else cookies[index] = cookie;
+    }
+    csrf = cookies.find((cookie) => cookie.name === 'csrftoken')?.value || csrf;
+  };
+
+  const headers = () => ({
+    'user-agent': userAgent,
+    'content-type': 'application/x-www-form-urlencoded',
+    'x-csrftoken': csrf,
+    'x-ig-app-id': APP_ID,
+    'x-ig-www-claim': '0',
+    'x-asbd-id': '129477',
+    'x-requested-with': 'XMLHttpRequest',
+    'x-instagram-ajax': '1',
+    referer: 'https://www.instagram.com/accounts/login/',
+    origin: 'https://www.instagram.com',
+    cookie: cookieHeader(),
+  });
+
+  const read = async (response) => {
+    absorb(extractSetCookies(response.headers));
+    const text = await response.text().catch(() => '');
+    let body = {};
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = { raw: text.slice(0, 2000) };
+    }
+    return { status: response.status, body, cookies: extractSetCookies(response.headers) };
+  };
+
+  return {
+    get csrf() {
+      return csrf;
+    },
+    get cookies() {
+      return cookies;
+    },
+    cookieHeader,
+    absorb,
+    headers,
+    async post(path, form = {}) {
+      const response = await fetchImpl(`https://www.instagram.com${path}`, {
+        method: 'POST',
+        headers: headers(),
+        body: new URLSearchParams(form).toString(),
+      });
+      return read(response);
+    },
+    async get(path) {
+      const response = await fetchImpl(`https://www.instagram.com${path}`, { headers: headers() });
+      return read(response);
+    },
+  };
+}
+
 function encPassword(password, at = Date.now()) {
   // instagram's web login expects the browser envelope, and the password inside it
   // is base64 — sending it raw is what makes the endpoint answer "login rejected".
@@ -624,6 +693,7 @@ module.exports = {
   parseCookieHeader,
   encPassword,
   loginFailure,
+  createWebSession,
   extractSetCookies,
   webLogin,
   resolveSessionid,
