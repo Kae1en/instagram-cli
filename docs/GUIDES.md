@@ -80,6 +80,13 @@ No clone is needed. The direct npm alternative is:
 npm install --global https://github.com/Kae1en/instagram-cli/archive/refs/heads/main.tar.gz
 ```
 
+After that, updating is the same idea — straight from GitHub, no git:
+
+```bash
+insta update --check    # what main has vs what is installed
+insta update            # download and install main
+```
+
 `insta login` prompts for the password, handles 2FA, and writes
 `~/.config/instagram-cli/session.json` with mode `0600`. If Instagram throws a
 checkpoint instead:

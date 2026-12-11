@@ -349,6 +349,11 @@ function buildProgram() {
         detail: 'insta trace',
       });
       checks.push({
+        check: 'version',
+        state: VERSION,
+        detail: 'insta update --check pulls the newest from github',
+      });
+      checks.push({
         check: 'chrome',
         state: require('./browser').findChrome() ? 'found' : 'missing',
         detail: 'login --browser',
@@ -374,6 +379,16 @@ function buildProgram() {
         { label: 'DETAIL', value: (row) => row.detail },
       ]);
       if (isJson()) out(checks);
+    });
+
+  program
+    .command('update')
+    .description('pull the latest source from github and install it — no git, no clone')
+    .option('--check', 'report what main has without installing')
+    .option('--force', 'reinstall even when the version already matches')
+    .action(async (options) => {
+      const update = require('./update');
+      await update.run({ check: options.check, force: options.force });
     });
 
   program

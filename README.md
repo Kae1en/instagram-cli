@@ -61,6 +61,7 @@ know exactly what the account can reach.
 - [Surviving blocks](#surviving-blocks)
 - [Reverse-engineered request map](#reverse-engineered-request-map)
 - [Adaptive pacing](#adaptive-pacing)
+- [Keeping it current](#keeping-it-current)
 - [Configuration](#configuration)
 - [How it works](#how-it-works)
 - [Tests](#tests)
@@ -102,6 +103,18 @@ npm install --global --install-links .
 
 The extracted folder can be deleted afterward. All installation routes end with
 `insta --version` and `insta`.
+
+### Keeping it current
+
+```bash
+insta update --check    # what main has vs what is installed
+insta update            # pull main from github and install it (no git, no clone)
+insta update --force    # reinstall even when the version matches
+```
+
+`insta update` is the same pipeline as `install.sh`: `npm pack` downloads the source
+tarball, `npm install -g` unpacks it, and the new binary is asked its version before the
+command returns. Nothing is written into the current directory and `git` is never called.
 
 ### Requirements
 
@@ -266,7 +279,7 @@ Every command supports `--json` (machine output) and `--dry-run` (change nothing
 Both flags work before or after the subcommand.
 
 ```
-insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety | trace
+insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety | trace | update
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
