@@ -27,6 +27,83 @@ Check what the account looks like from the API side before you build on it:
 ```bash
 insta me
 insta status
+insta map
+```
+
+## 1b. Browser login (recommended)
+
+Password login through the API is the path that gets flagged. Browser login is not:
+Instagram sees a normal web session, and the CLI only picks up the cookies afterwards.
+
+```bash
+# termux
+pkg install chromium
+# desktop: any chrome/chromium/brave/edge works, or set CHROME_PATH
+
+insta login --browser
+```
+
+What happens:
+
+1. The CLI starts a private Chrome profile at `~/.config/instagram-cli/browser-profile`
+   with a debug port on `127.0.0.1` only.
+2. A window opens on Instagram's login page. You sign in with password, 2FA, or clear a
+   checkpoint — whatever it asks. Your password never reaches the CLI.
+3. Every 1.5s the CLI checks the cookie jar over CDP for `sessionid` + `ds_user_id`.
+4. On capture it reads `sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did`, `rur`,
+   writes them into the client state, verifies with `current_user`, saves the session,
+   and closes the browser.
+5. `insta map` runs automatically and prints which endpoint groups answered.
+
+Leaving the browser open for another account swap:
+
+```bash
+insta login --browser --keep-open
+```
+
+Already have Chrome running with debugging?
+
+```bash
+google-chrome --remote-debugging-port=9222
+insta login --attach --port 9222
+```
+
+No browser automation at all:
+
+```bash
+insta login --sessionid "$(pbpaste)"     # one value, csrf + user id resolved for you
+insta login --cookies "sessionid=...; csrftoken=...; ds_user_id=..."
+```
+
+The sessionid route fetches the homepage to grab `csrftoken` and calls the web
+`current_user` endpoint to learn the numeric id — one cookie, three pieces of state.
+
+### What `insta map` tells you
+
+```
+CAPABILITY      STATUS    MS   DETAIL
+account         ✓ ok      180  ok
+profile         ✓ ok      220  ok
+relationship    ✓ ok      190  ok
+timeline        ✓ ok      510  12 item(s)
+explore         ✓ ok      470  10 item(s)
+hashtag         ✓ ok      600  20 item(s)
+followers       ✓ ok      380  50 item(s)
+inbox           ✓ ok      430  18 item(s)
+dm requests     ✓ ok      390  0 item(s)
+stories tray    ✓ ok      360  9 item(s)
+reels           ✓ ok      540  6 item(s)
+music           ✓ ok      410  10 item(s)
+location        ✓ ok      350  ok
+insights        · n/a     120  only for creator/business accounts
+```
+
+`blocked` means the endpoint refused for this account (usually creator-only data).
+`n/a` means optional data the account type does not expose. The report is written to
+`~/.config/instagram-cli/capabilities.json`, so scripts can check it before running:
+
+```bash
+insta --json map | jq -r '.results[] | select(.status != "ok") | .capability'
 ```
 
 ## 2. Creator posting routine
@@ -186,6 +263,11 @@ insta --json insights --limit 30 | jq '.totals, .bestPost'
 | reel rejected | too long / wrong codec | ≤180s, H.264 MP4; CLI converts on import |
 | `no thread with X` | never messaged | send once with `insta dm send X -t hi` |
 | scheduler silent | daemon dead | check `~/.config/instagram-cli/scheduler.log` |
+| `no chrome/chromium found` | no browser binary | `pkg install chromium` or `CHROME_PATH=/path/to/chrome` |
+| browser login times out | window closed / wrong account | retry; cookies are polled for 5 minutes |
+| `nothing listening on 127.0.0.1:9222` | chrome not in debug mode | start it with `--remote-debugging-port=9222` |
+| `sessionid rejected` | cookie expired or wrong account | grab a fresh sessionid from devtools |
+| map shows `blocked` everywhere | session dead | `insta login --browser` again |
 
 Debug a crash with the stack:
 
@@ -202,6 +284,8 @@ DEBUG=1 insta status
 ├── schedule.json    queued jobs
 ├── follow-log.json  every follow this tool made, timestamped
 ├── auto-state.json  answered message ids, follower snapshot
+├── capabilities.json  last `insta map` report
+├── browser-profile/   private chrome profile used by `login --browser`
 ├── downloads/       default download target
 ├── tmp/             ffmpeg conversions and cover frames
 └── scheduler.log    when you run the daemon with nohup

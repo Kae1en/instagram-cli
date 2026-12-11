@@ -15,8 +15,13 @@ insta bulk follow prospects.txt --limit 30
 insta schedule story teaser.jpg --at "2026-12-12 18:30"
 insta auto reply -k "price,link" -r "sent you a DM"
 insta download user someone --limit 50 -o ./archive
-insta insights
+insta map
 ```
+
+Login can be browser-driven: `insta login --browser` opens a private Chrome window,
+you sign in normally (password, 2FA, checkpoint — Instagram sees a real browser), the
+CLI captures the session cookies and immediately probes every endpoint group so you
+know exactly what the account can reach.
 
 ## Contents
 
@@ -71,25 +76,71 @@ already JPEG/MP4 pass through untouched.
 |---|---|
 | Node 18+ | global `fetch`, ESM interop |
 | ffmpeg + ffprobe | transcode, cover frame, photo conversion, duration checks |
+| Chrome/Chromium (optional) | only for `insta login --browser`; termux: `pkg install chromium` |
 | ~/.config/instagram-cli | session, config, queue, logs (created on first run) |
 
 ## Login
 
+Three ways in. All end with the same session file and a capability map.
+
 ```bash
-insta login -u yourname            # password prompt, 2FA handled
-insta login -u yourname -p ...     # or pass it, or set $INSTA_PASSWORD
-insta verify -u yourname           # only if Instagram threw a checkpoint
-insta whoami
-insta status
+# 1. browser login — most reliable, Instagram sees a normal web login
+insta login --browser
+
+# 2. attach to a Chrome you already started with remote debugging
+google-chrome --remote-debugging-port=9222
+insta login --attach --port 9222
+
+# 3. cookie login — no browser automation at all
+insta login --sessionid <sessionid>
+insta login --cookies "sessionid=...; csrftoken=...; ds_user_id=..."
+
+# 4. password login — works, but this is the one that triggers checkpoints
+insta login -u yourname
+insta verify -u yourname            # only if Instagram threw a checkpoint
 ```
 
-The session is stored at `~/.config/instagram-cli/session.json` with mode `0600` and
-includes the device fingerprint, so later runs look like the same phone.
+`--browser` launches a private Chrome/Chromium profile (separate from your daily
+browser), waits for you to finish the login however Instagram asks, then reads the
+`sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did` and `rur` cookies over CDP.
+Your password never touches the CLI. `--keep-open` leaves the window up.
+
+`--sessionid` takes one value: it fetches `csrftoken` from the homepage and the user id
+from the web `current_user` endpoint, so you do not have to hunt for three cookies.
+
+After a successful login the CLI runs `insta map` automatically (`--no-map` to skip):
+
+```
+CAPABILITY   STATUS   MS   DETAIL
+account      ✓ ok     210  ok
+profile      ✓ ok     240  ok
+timeline     ✓ ok     480  12 item(s)
+explore      ✓ ok     430  10 item(s)
+…
+insights     · n/a     90  only for creator/business accounts
+```
+
+```bash
+insta map              # last report
+insta map --refresh    # probe again
+insta map --json       # machine readable
+```
+
+Saved to `~/.config/instagram-cli/capabilities.json`. `map` is read-only: it asks each
+endpoint group for one page and records what answered, what refused and how fast.
+
+The session lives at `~/.config/instagram-cli/session.json` with mode `0600` and
+includes the cookie jar and device fingerprint, so later runs look like the same phone.
 
 | command | does |
 |---|---|
-| `insta login -u <user> [-p <pass>]` | log in, handle 2FA, save session |
+| `insta login --browser [--keep-open]` | private browser, human login, cookie capture |
+| `insta login --attach [--port 9222]` | reuse a Chrome already in debug mode |
+| `insta login --sessionid <id>` | cookie login from one value |
+| `insta login --cookies <header>` | cookie login from a pasted header |
+| `insta login -u <user> [-p <pass>]` | password + 2FA login |
 | `insta verify -u <user> [-c <code>]` | finish a checkpoint challenge |
+| `insta map [--refresh]` | endpoint capability report |
 | `insta logout` | server logout + delete the local session |
 | `insta whoami` | session file and age |
 | `insta me` | profile as Instagram reports it |
@@ -101,7 +152,7 @@ Every command supports `--json` (machine output) and `--dry-run` (change nothing
 Both flags work before or after the subcommand.
 
 ```
-insta login | verify | logout | whoami | me | status
+insta login | verify | logout | whoami | me | status | map
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
@@ -308,8 +359,10 @@ skips the login prompt, `NO_COLOR` disables ANSI, `DEBUG=1` prints stack traces.
 
 ```
 bin/insta.js      entry point, global flags
-src/cli.js        command tree (39 commands, 13 groups)
-src/client.js     login, 2FA, checkpoint, session, error mapping
+src/cli.js        command tree (40 commands, 13 groups)
+src/client.js     login (browser/cookie/password), 2FA, checkpoint, session
+src/browser.js    chrome discovery, CDP cookie capture, sessionid resolution
+src/capability.js endpoint probe used by `insta map` and after login
 src/publish.js    photo/video/reel/album/story, ffmpeg, music attach
 src/actions.js    like, save, comment, delete, edit, repost
 src/social.js     follow/unfollow/bulk, follower diffs, requests
@@ -336,8 +389,9 @@ npm test
 ```
 
 Offline suite: shortcode↔pk decoding, ffmpeg mp4/cover/duration path, reel publish
-injection (`product_type=reels`, `music_params`), story audience handling, pacing,
-dry-run guards, config nesting. No account needed. CI runs the same suite on Node 20/22.
+injection (`product_type=reels`, `music_params`), story audience handling, cookie→client
+state conversion, session file round-trip through disk, pacing, dry-run guards, config
+nesting. No account and no browser needed. CI runs the same suite on Node 20/22.
 
 ## Limits and honest notes
 

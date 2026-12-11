@@ -13,6 +13,7 @@ const util = require('../src/util');
 const publish = require('../src/publish');
 const actions = require('../src/actions');
 const dm = require('../src/dm');
+const browser = require('../src/browser');
 
 function makeVideo() {
   const file = path.join(process.env.INSTA_CONFIG_DIR, 'clip.mp4');
@@ -138,6 +139,53 @@ test('dm thread targets a thread id when it is long enough', () => {
   const entity = dm.threadEntity;
   assert.equal(typeof entity, 'function');
   assert.equal(dm.userLabel([{ pk: '1', username: 'me' }, { pk: '2', username: 'other' }], '1'), 'other');
+});
+
+test('cookie header parses into pairs', () => {
+  const cookies = browser.parseCookieHeader('sessionid=abc; csrftoken=xyz; mid=1');
+  assert.deepEqual(cookies.map((c) => c.name), ['sessionid', 'csrftoken', 'mid']);
+  assert.equal(cookies[1].value, 'xyz');
+  assert.throws(() => browser.parseCookieHeader('broken'));
+});
+
+test('browser cookies become a usable client session', async () => {
+  const { IgApiClient } = require('instagram-private-api');
+  const ig = new IgApiClient();
+  ig.state.generateDevice('cookie-user');
+  const cookies = browser.sessionidCookies('abc123', {
+    csrftoken: 'tok-1',
+    ds_user_id: '4242',
+  });
+  const info = await browser.applyCookies(ig, cookies);
+  assert.equal(info.cookies, 3);
+  assert.equal(ig.state.cookieUserId, '4242');
+  assert.equal(ig.state.cookieCsrfToken, 'tok-1');
+
+  const state = await ig.state.serialize();
+  delete state.constants;
+  const restored = new IgApiClient();
+  await restored.state.deserialize(state);
+  assert.equal(restored.state.cookieUserId, '4242');
+});
+
+test('session file round-trips through disk', async () => {
+  const client = require('../src/client');
+  const { IgApiClient } = require('instagram-private-api');
+  const ig = new IgApiClient();
+  ig.state.generateDevice('disk-user');
+  await browser.applyCookies(ig, browser.sessionidCookies('sid-1', { csrftoken: 'tok-2', ds_user_id: '9191' }));
+  await client.persistSession(ig, 'disk-user');
+  const restored = client.getClient();
+  assert.equal(restored.state.cookieUserId, '9191');
+  assert.equal(restored.state.cookieCsrfToken, 'tok-2');
+  assert.equal(client.sessionInfo().username, 'disk-user');
+});
+
+test('applyCookies rejects cookies with no user id', async () => {
+  const { IgApiClient } = require('instagram-private-api');
+  const ig = new IgApiClient();
+  ig.state.generateDevice('cookie-user');
+  await assert.rejects(() => browser.applyCookies(ig, [{ name: 'sessionid', value: 'x', domain: '.instagram.com' }]), /ds_user_id/);
 });
 
 test('config set writes nested values', () => {

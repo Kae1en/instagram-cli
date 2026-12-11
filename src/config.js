@@ -13,6 +13,7 @@ const PATHS = {
   schedule: path.join(ROOT, 'schedule.json'),
   followLog: path.join(ROOT, 'follow-log.json'),
   autoState: path.join(ROOT, 'auto-state.json'),
+  capabilities: path.join(ROOT, 'capabilities.json'),
   downloads: path.join(ROOT, 'downloads'),
   tmp: path.join(ROOT, 'tmp'),
   log: path.join(ROOT, 'insta.log'),

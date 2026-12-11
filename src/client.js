@@ -12,6 +12,7 @@ const {
 } = require('instagram-private-api');
 
 const { loadConfig, loadSession, saveSession, clearSession, PATHS } = require('./config');
+const { applyCookies } = require('./browser');
 const { say, paint, out, pace } = require('./util');
 
 async function ask(question) {
@@ -53,8 +54,9 @@ function restoreSession(ig) {
   return session;
 }
 
-function persistSession(ig, username) {
-  const state = ig.state.serialize();
+async function persistSession(ig, username) {
+  // serialize() is async — awaiting it is what actually writes the cookie jar.
+  const state = await ig.state.serialize();
   delete state.constants;
   saveSession({
     username: username || loadSession()?.username || null,
@@ -92,7 +94,7 @@ async function login({ username, password, config = loadConfig() }) {
         trustThisDevice: '1',
       });
     } else if (err instanceof IgCheckpointError) {
-      persistSession(ig, username);
+      await persistSession(ig, username);
       throw new Error(
         'checkpoint required. Approve the login in the Instagram app or browser, then run: insta verify -u ' +
           username,
@@ -107,7 +109,7 @@ async function login({ username, password, config = loadConfig() }) {
   }
 
   process.nextTick(() => ig.simulate.postLoginFlow().catch(() => {}));
-  persistSession(ig, result.username || username);
+  await persistSession(ig, result.username || username);
   await ig.account.currentUser().catch(() => null);
   return { ig, user: result };
 }
@@ -125,13 +127,24 @@ async function verifyCheckpoint({ username, code, config = loadConfig() }) {
   if (code) {
     const state = await ig.challenge.sendSecurityCode(code);
     if (state?.logged_in_user) {
-      persistSession(ig, name);
+      await persistSession(ig, name);
       return { ok: true, user: state.logged_in_user.username };
     }
     throw new Error(`checkpoint still open: ${state?.message || state?.challenge?.challenge_type || 'unknown'}`);
   }
   const state = await ig.challenge.state();
   return { ok: false, state };
+}
+
+// Browser cookies -> working session. No password, no API login, no checkpoint.
+async function loginWithCookies({ cookies, username, config = loadConfig() }) {
+  if (!cookies?.length) throw new Error('no cookies captured');
+  const ig = buildClient(config);
+  ig.state.generateDevice(username || 'insta-session');
+  const info = await applyCookies(ig, cookies);
+  const me = await ig.account.currentUser();
+  await persistSession(ig, me.username || username || null);
+  return { ig, user: me, userId: info.userId, cookieCount: info.cookies };
 }
 
 function getClient({ config = loadConfig(), requireSession = true } = {}) {
@@ -210,6 +223,7 @@ module.exports = {
   askSecret,
   buildClient,
   login,
+  loginWithCookies,
   verifyCheckpoint,
   getClient,
   sessionInfo,

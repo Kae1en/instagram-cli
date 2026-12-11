@@ -16,7 +16,9 @@
   },
   "dependencies": {
     "commander": "^15.1.0",
+    "image-size": "^0.7.4",
     "instagram-private-api": "^1.46.1",
-    "image-size": "^0.7.4"
+    "puppeteer-core": "^26.1.0",
+    "tough-cookie": "2.5.0"
   }
 }

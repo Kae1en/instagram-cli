@@ -78,16 +78,60 @@ function buildProgram() {
 
   program
     .command('login')
-    .description('log in and save the session')
+    .description('log in and save the session (browser, cookies or password)')
     .option('-u, --username <username>', 'instagram username')
     .option('-p, --password <password>', 'password (else prompt or $INSTA_PASSWORD)')
+    .option('--browser', 'open a private browser, you log in, the session is captured')
+    .option('--attach', 'use a chrome already started with --remote-debugging-port')
+    .option('--port <port>', 'debug port for --attach', '9222')
+    .option('--keep-open', 'leave the browser window open after capture')
+    .option('--sessionid <id>', 'log in with a sessionid cookie')
+    .option('--cookies <header>', 'paste a cookie header from devtools')
+    .option('--no-map', 'skip the capability map after login')
     .action(async (options) => {
-      const { user } = await client.login({
-        username: options.username,
-        password: options.password,
-      });
+      const browser = require('./browser');
+      const capability = require('./capability');
+      let user;
+      let ig;
+
+      if (options.browser || options.attach) {
+        const captured = options.browser
+          ? await browser.loginWithBrowser({ keepOpen: options.keepOpen })
+          : await browser.loginWithAttachedBrowser({ port: Number(options.port) });
+        say.ok(`captured ${browser.describeCookies(captured.cookies)}`);
+        if (captured.keepOpen) say.dim('browser left open — close it when you are done');
+        const result = await client.loginWithCookies({ cookies: captured.cookies, username: options.username });
+        user = result.user;
+        ig = result.ig;
+      } else if (options.sessionid) {
+        const resolved = await browser.resolveSessionid(options.sessionid);
+        const cookies = browser.sessionidCookies(options.sessionid, {
+          csrftoken: resolved.csrf,
+          ds_user_id: resolved.userId,
+        });
+        const result = await client.loginWithCookies({ cookies, username: resolved.username || options.username });
+        user = result.user;
+        ig = result.ig;
+      } else if (options.cookies) {
+        const cookies = browser.parseCookieHeader(options.cookies);
+        const result = await client.loginWithCookies({ cookies, username: options.username });
+        user = result.user;
+        ig = result.ig;
+      } else {
+        const result = await client.login({ username: options.username, password: options.password });
+        user = result.user;
+        ig = result.ig;
+      }
+
       say.ok(`logged in as @${user.username}`);
-      out({ ok: true, username: user.username, session: PATHS.session });
+      out({ ok: true, username: user.username, method: options.browser ? 'browser' : options.attach ? 'attach' : options.sessionid ? 'sessionid' : options.cookies ? 'cookies' : 'password', session: PATHS.session });
+
+      if (options.map !== false) {
+        say.info('mapping endpoints…');
+        const report = await capability.probe(ig, { me: user });
+        capability.save(report);
+        capability.print(report);
+      }
     });
 
   program
@@ -109,6 +153,17 @@ function buildProgram() {
       await client.logout();
       say.ok('logged out');
       out({ ok: true });
+    });
+
+  program
+    .command('map')
+    .description('probe every endpoint group and report what this session can reach')
+    .option('--refresh', 'probe now instead of reading the last report')
+    .action(async (options) => {
+      const capability = require('./capability');
+      let report = options.refresh ? null : capability.last();
+      if (!report) report = await withClient(({ ig }) => capability.probe(ig).then(capability.save));
+      capability.print(report);
     });
 
   program
