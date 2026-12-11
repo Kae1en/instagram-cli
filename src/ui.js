@@ -49,7 +49,9 @@ function readLine() {
 
 // Commands that read stdin get it; everything else gets /dev/null so the menu keeps
 // its own input stream intact.
-const INTERACTIVE = new Set(['login', 'verify', 'unlock']);
+// `recover` prompts for the emailed code and the new password itself, so it keeps the
+// terminal; everything else runs with /dev/null so the menu's reader stays intact.
+const INTERACTIVE = new Set(['login', 'verify', 'unlock', 'recover']);
 
 // --- command palette ---------------------------------------------------------
 
@@ -270,7 +272,9 @@ async function accountScreen() {
   while (true) {
     const choice = await choose('Account', [
       { label: 'status', note: 'followers, unread DMs, requests, stories' },
-      { label: 'log in', note: 'browser, handle or email + password' },
+      { label: 'log in', note: 'browser, handle or email + password · app flow when refused' },
+      { label: 'forgot password', note: 'code by email or SMS, then a new password' },
+      { label: 'authenticator 2FA', note: 'current code, or save the secret' },
       { label: 'who am i', note: 'session file' },
       { label: 'endpoint map', note: 'what this account can reach' },
       { label: 'doctor', note: 'session, cooldown, proxy, device' },
@@ -283,6 +287,8 @@ async function accountScreen() {
     else if (choice.label === 'who am i') await run(['whoami']);
     else if (choice.label === 'endpoint map') await run(['map', '--refresh']);
     else if (choice.label === 'doctor') await run(['doctor', '--probe']);
+    else if (choice.label === 'forgot password') await recoverScreen();
+    else if (choice.label === 'authenticator 2FA') await totpScreen();
     else if (choice.label === 'unlock') await run(['unlock']);
     else if (choice.label === 'log out') {
       if (await confirm('log out and delete the session?')) await run(['logout']);
@@ -294,6 +300,87 @@ async function accountScreen() {
       if (password) args.push('-p', password);
       await run(args);
     }
+  }
+}
+
+// --- recovery and codes ------------------------------------------------------
+
+async function recoverScreen() {
+  while (true) {
+    const choice = await choose('Recover', [
+      { label: 'forgot password', note: 'send a code to the email or SMS, then set a new password' },
+      { label: 'find an account', note: 'email or phone → username and which reset channels are open' },
+      { label: 'paste the reset link', note: 'from the email — skips the code step' },
+      { label: 'i have the code', note: 'set a new password straight away' },
+      { label: 'authenticator 2FA', note: 'current code, or save the secret' },
+    ], { subtitle: 'all of it runs in this terminal — no browser, no app' });
+    if (!choice) return;
+
+    const label = choice.label;
+    if (label === 'forgot password') {
+      const identifier = await ask('username, email or phone', { required: true });
+      if (identifier) await run(['recover', identifier]);
+      continue;
+    }
+    if (label === 'find an account') {
+      const identifier = await ask('email or phone', { required: true });
+      if (identifier) await run(['recover', identifier, '--lookup']);
+      continue;
+    }
+    if (label === 'paste the reset link') {
+      const link = await ask('link from the email', { required: true });
+      if (!link) continue;
+      if (await confirm('open it with the web endpoint instead of the app?', false)) {
+        await run(['recover', '--link', link, '--web']);
+      } else {
+        await run(['recover', '--link', link]);
+      }
+      continue;
+    }
+    if (label === 'i have the code') {
+      const identifier = await ask('username, email or phone', { required: true });
+      if (!identifier) continue;
+      const code = await ask('code from the email or SMS', { required: true });
+      if (!code) continue;
+      const password = await askPassword('new password');
+      const args = ['recover', identifier, '--code', code];
+      if (password) args.push('-p', password);
+      await run(args);
+      continue;
+    }
+    if (label === 'authenticator 2FA') await totpScreen();
+  }
+}
+
+async function totpScreen() {
+  while (true) {
+    const secret = loadConfig().totpSecret || process.env.INSTA_TOTP_SECRET || '';
+    const choice = await choose('Authenticator 2FA', [
+      { label: 'current code', note: secret ? 'prints the code and how long it lasts' : 'needs a secret saved first' },
+      { label: 'save a secret', note: 'base32 from the 2FA setup screen — stored 0600' },
+      { label: 'is one stored?', note: 'checks config and $INSTA_TOTP_SECRET' },
+    ], { subtitle: secret ? 'secret saved — 2FA answers itself' : 'no secret saved yet' });
+    if (!choice) return;
+
+    if (choice.label === 'current code') {
+      if (!secret) {
+        say.warn('no secret yet — pick "save a secret" first');
+        continue;
+      }
+      await run(['totp']);
+      continue;
+    }
+    if (choice.label === 'save a secret') {
+      const value = await askPassword('base32 secret');
+      if (!value) continue;
+      if (await confirm('save it so 2FA is answered automatically?', true)) {
+        await run(['totp', '--secret', value]);
+      } else {
+        await run(['totp', '--secret', value, '--show']);
+      }
+      continue;
+    }
+    if (choice.label === 'is one stored?') await run(['totp', '--show']);
   }
 }
 
@@ -625,6 +712,8 @@ async function settingsScreen() {
       { label: 'set a value', note: 'delays.min=4000' },
       { label: 'safety ledger', note: 'cooldowns, proxy, budget' },
       { label: 'reverse-engineered map', note: 'endpoints, classes, pacing gaps' },
+      { label: 'check for an update', note: 'compares with the published source' },
+      { label: 'update insta', note: 'pull and install the newest build, no git' },
       { label: 'reset config' },
     ]);
     if (!choice) return;
@@ -642,6 +731,10 @@ async function settingsScreen() {
       if (pair) await run(['config', 'set', pair]);
     } else if (label === 'safety ledger') await run(['safety']);
     else if (label === 'reverse-engineered map') await run(['trace', '--recent', '5']);
+    else if (label === 'check for an update') await run(['update', '--check']);
+    else if (label === 'update insta') {
+      if (await confirm('pull and install the newest build now?')) await run(['update', '--force']);
+    }
     else if (label === 'reset config') {
       if (await confirm('reset config to defaults?')) await run(['config', 'reset']);
     }
@@ -661,12 +754,14 @@ function overview() {
   }
   const account = session?.username ? `@${session.username}` : 'not logged in';
   const recovery = session?.auth ? ' · auto-recovery on' : '';
-  return `${account}${recovery} · ${pending} scheduled · ${config.delays.min}-${config.delays.max}ms pacing`;
+  const twoFactor = (config.totpSecret || process.env.INSTA_TOTP_SECRET) ? ' · 2FA auto' : '';
+  return `${account}${recovery}${twoFactor} · ${pending} scheduled · ${config.delays.min}-${config.delays.max}ms pacing`;
 }
 
 async function menu() {
   const groups = [
     { label: 'Account', note: 'status, login, doctor', screen: accountScreen },
+    { label: 'Recover', note: 'forgot password · reset link · 2FA codes', screen: recoverScreen },
     { label: 'Post', note: 'publish now or later · reels, photos, stories', screen: postScreen },
     { label: 'Feed and reels', note: 'browse, watch, view stories', screen: feedScreen },
     { label: 'Engage', note: 'like, save, comment', screen: engageScreen },
@@ -675,7 +770,7 @@ async function menu() {
     { label: 'Download', note: 'posts, accounts, saved', screen: downloadScreen },
     { label: 'Schedule', note: 'queue and run scheduled posts', screen: scheduleScreen },
     { label: 'Automation', note: 'replies, welcome, autopilot', screen: autoScreen },
-    { label: 'Settings', note: 'config, pacing, safety, request map', screen: settingsScreen },
+    { label: 'Settings', note: 'config, pacing, safety, updates, request map', screen: settingsScreen },
   ];
 
   while (true) {

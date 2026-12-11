@@ -30,7 +30,7 @@ test('menu shows account, queue and pacing at a glance', () => {
 });
 
 test('q cancels a form without running a command', () => {
-  const output = menu('2\n1\nq\n0\n0\n');
+  const output = menu('3\n1\nq\n0\n0\n');
   assert.doesNotMatch(output, /insta post reel/);
   assert.doesNotMatch(output, /TypeError/);
 });
@@ -38,11 +38,35 @@ test('q cancels a form without running a command', () => {
 test('post menu supports scheduling as well as immediate publishing', () => {
   const file = path.join(STATE, 'post.jpg');
   fs.writeFileSync(file, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
-  const output = menu(`2\n3\n${file}\nhello\n2030-01-02 12:00\n1d\n0\n0\n`);
+  const output = menu(`3\n3\n${file}\nhello\n2030-01-02 12:00\n1d\n0\n0\n`);
   assert.match(output, /insta schedule photo/);
   assert.match(output, /--at 2030-01-02 12:00/);
   assert.match(output, /--repeat 1d/);
   assert.match(output, /✓ done/);
+});
+
+test('the front page carries the recovery group and its options', () => {
+  const output = menu('2\n0\n0\n');
+  assert.match(output, /Recover/);
+  assert.match(output, /forgot password/);
+  assert.match(output, /paste the reset link/);
+  assert.match(output, /authenticator 2FA/);
+  assert.match(output, /no browser, no app/);
+});
+
+test('the 2FA screen shows the code, saving and a stored-secret check', () => {
+  const output = menu('2\n5\n0\n0\n0\n');
+  assert.match(output, /Authenticator 2FA/);
+  assert.match(output, /save a secret/);
+  assert.match(output, /is one stored\?/);
+  assert.match(output, /no secret saved yet/);
+});
+
+test('settings carries the self-update entries', () => {
+  const output = menu('11\n0\n0\n');
+  assert.match(output, /check for an update/);
+  assert.match(output, /update insta/);
+  assert.match(output, /no git/);
 });
 
 test('command display masks passwords', () => {

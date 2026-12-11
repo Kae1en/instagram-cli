@@ -20,7 +20,8 @@ insta                 # the launch command — menu, numbers and a /command pale
  @account · auto-recovery on · 3 scheduled · 1500-4500ms pacing
 ────────────────────────────────────────────────────────
   1  Account       status, login, doctor
-  2  Post          publish now or later · reels, photos, stories
+  2  Recover       forgot password · reset link · 2FA codes
+  3  Post          publish now or later · reels, photos, stories
   ...
 insta › /
 /login   log in   /post reel  publish a reel   /auto run  autopilot   ...
@@ -139,9 +140,11 @@ insta menu       # same thing, explicit
 ────────────────────────────────────────────────────────
   1  Account
      status, login, doctor
+  2  Recover
+     forgot password · reset link · 2FA codes
   ...
- 10  Settings
-     config, pacing, safety, request map
+ 11  Settings
+     config, pacing, safety, updates, request map
  number to open · / for every command · type a command directly · q quits
   0  quit
 ```
@@ -150,7 +153,7 @@ Three ways to drive it, all from the same prompt:
 
 | type this | what happens |
 |---|---|
-| `2` | opens group 2 (Post) and asks follow-up questions |
+| `3` | opens group 3 (Post) and asks follow-up questions |
 | `/` or `/help` | lists every command with a one-line description |
 | `/post reel ./clip.mp4 -c "ship it"` | runs that exact command |
 | `post reel ./clip.mp4 -c "ship it"` | same thing without the slash |
@@ -332,6 +335,7 @@ Both flags work before or after the subcommand.
 
 ```
 insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety | trace | totp | update
+insta recover [query] [--lookup] [--code <code>] [--password <pass>] [--link <url>]
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
