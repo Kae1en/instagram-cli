@@ -170,7 +170,7 @@ Every command supports `--json` (machine output) and `--dry-run` (change nothing
 Both flags work before or after the subcommand.
 
 ```
-insta login | verify | logout | whoami | me | status | map
+insta login | verify | logout | whoami | me | status | map | doctor | unlock | safety
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
@@ -376,6 +376,60 @@ insta top --by plays
 insta --json insights --limit 30 | jq '.totals, .bestPost'
 ```
 
+## Surviving blocks
+
+Instagram pushes back in four ways. All four are handled inside `withClient`, so no
+command has to think about them.
+
+| pushback | what happens |
+|---|---|
+| `429` / "wait a few minutes" | cooldown is written to `resilience.json`, the command sleeps it out, the proxy rotates |
+| `login_required` / dead session | silent re-authentication, then the original call retries |
+| `challenge_required` / checkpoint | challenge solver picks email or sms, sends the code, verifies it |
+| `media_needs_reupload` / 5xx / network reset | bounded retry with exponential backoff, then the upload is redone |
+
+```bash
+insta doctor            # session, cooldown, proxy, device, chrome, ffmpeg
+insta doctor --probe    # one live read request to prove the session
+insta doctor --reset    # wipe cooldowns and rate hits
+insta unlock            # clear a checkpoint: picks email/sms automatically
+insta unlock --code 123456
+insta unlock --review   # answer "this was me"
+insta safety            # current keep-alive ledger
+```
+
+**Cooldowns are persistent.** A 429 writes a timestamp to disk, so a daemon restart
+after a block waits instead of hammering. Repeated hits inside an hour scale the pause
+(`cooldownMinutes × hits`, capped by `maxCooldownMinutes`).
+
+**Proxy pool.** Add several routes and the client rotates on the first block:
+
+```bash
+insta safety --proxy "socks5://1.2.3.4:1080,socks5://5.6.7.8:1080"
+```
+
+`insta safety --no-rotate` pins one route. With no pool, `config.proxy` is used.
+
+**Write budget.** Hard cap on write actions per hour, for accounts on a short leash:
+
+```bash
+insta safety --budget 40
+```
+
+**Device identity is remembered.** `~/.config/instagram-cli/devices.json` keeps the
+device string, id, uuid, phone id, ad id and build per account, and every login reuses
+them. A session that looks like the same phone gets challenged far less than one that
+looks brand new.
+
+**Silent re-auth.** `insta login --remember` stores the credentials in the session file
+(mode `0600`) so a dead session re-authenticates and the command continues. Without it,
+session loss still says `run: insta login`.
+
+```bash
+insta login -u you@mail.com -p 'secret' --remember
+insta safety --retries 5 --cooldown 5 --max-cooldown 30
+```
+
 ## Configuration
 
 Config is JSON at `~/.config/instagram-cli/config.json`, merged over defaults:
@@ -418,6 +472,7 @@ src/download.js   media asset downloads
 src/schedule.js   queue, retries, daemon
 src/auto.js       reply, welcome, bulk DM, unfollow, autopilot
 src/report.js     status, insights, top posts
+src/resilience.js retries, cooldowns, proxy pool, challenge solver, device identity
 src/config.js     paths, config, session files
 src/util.js       pacing, id decoding, tables, colours
 ```
@@ -437,8 +492,9 @@ npm test
 Offline suite: shortcode↔pk decoding, ffmpeg mp4/cover/duration path, reel publish
 injection (`product_type=reels`, `music_params`), story audience handling, cookie→client
 state conversion, session file round-trip through disk, browser cookie parsing,
-`enc_password` envelope, web-login guards, autopilot defaults, pacing, dry-run guards,
-config nesting. No account and no browser needed. CI runs the same suite on Node 20/22.
+`enc_password` envelope, web-login guards, autopilot defaults, error classification,
+cooldown scaling, guarded retries, challenge solving, proxy rotation, write budget,
+device reuse, pacing, dry-run guards, config nesting. No account and no browser needed. CI runs the same suite on Node 20/22.
 
 ## Limits and honest notes
 

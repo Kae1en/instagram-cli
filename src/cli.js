@@ -5,7 +5,7 @@ const path = require('path');
 const { Command } = require('commander');
 
 const { loadConfig, saveConfig, setConfigPath, PATHS, DEFAULTS } = require('./config');
-const { say, out, parseList, table, formatDate, human, paint, ensureFile, readLines, isDryRun } = require('./util');
+const { say, out, parseList, table, formatDate, human, paint, ensureFile, readLines, isDryRun, isJson } = require('./util');
 const client = require('./client');
 const publisher = require('./publish');
 const actions = require('./actions');
@@ -88,6 +88,7 @@ function buildProgram() {
     .option('--keep-open', 'leave the browser window open after capture')
     .option('--sessionid <id>', 'log in with a sessionid cookie')
     .option('--cookies <header>', 'paste a cookie header from devtools')
+    .option('--remember', 'store the credentials (0600) so a dead session re-auths itself')
     .option('--no-map', 'skip the capability map after login')
     .action(async (options) => {
       const browser = require('./browser');
@@ -161,6 +162,16 @@ function buildProgram() {
         ig = result.ig;
       }
 
+      if (options.remember && options.username) {
+        const pass = options.password || process.env.INSTA_PASSWORD;
+        if (pass) {
+          client.rememberCredentials({ username: options.username, password: pass });
+          say.dim('credentials saved — a dead session will re-authenticate on its own');
+        } else {
+          say.warn('--remember needs -p or $INSTA_PASSWORD; nothing stored');
+        }
+      }
+
       say.ok(`logged in as @${user.username}`);
       out({
         ok: true,
@@ -207,6 +218,168 @@ function buildProgram() {
       let report = options.refresh ? null : capability.last();
       if (!report) report = await withClient(({ ig }) => capability.probe(ig).then(capability.save));
       capability.print(report);
+    });
+
+  program
+    .command('unlock')
+    .description('clear a checkpoint or challenge without leaving the terminal')
+    .option('-c, --code <code>', 'verification code from email/sms')
+    .option('--auto', 'pick the email/sms contact point automatically and ask for the code')
+    .option('--reset', 'reset the challenge and start over')
+    .option('--review', 'answer "this was me" (delta login review)')
+    .action(async (options) => {
+      const resilience = require('./resilience');
+      const { user } = await withClient(
+        async ({ ig }) => {
+          if (options.reset) {
+            await ig.challenge.reset().catch(() => null);
+          }
+          if (options.review) {
+            await withClient(() => Promise.resolve(null), { requireSession: true }).catch(() => {});
+          }
+          let step = null;
+          if (options.review) {
+            step = await ig.challenge.deltaLoginReview('1');
+          } else if (options.code) {
+            step = await ig.challenge.sendSecurityCode(String(options.code));
+          } else {
+            step = await resilience.solveChallenge(ig, { ask: client.ask });
+          }
+          const loggedIn = step?.logged_in_user || step?.action === 'close' || !step?.challenge;
+          if (loggedIn) {
+            const me = await ig.account.currentUser().catch(() => null);
+            return { user: me || { username: client.sessionInfo()?.username }, step };
+          }
+          return { user: null, step };
+        },
+        { reauth: false },
+      );
+
+      if (user?.username) {
+        say.ok(`challenge cleared — @${user.username} is live again`);
+        out({ ok: true, username: user.username });
+      } else {
+        say.warn('challenge still open — run: insta unlock --reset, or login --browser');
+        out({ ok: false });
+      }
+    });
+
+  program
+    .command('doctor')
+    .description('diagnose the session: auth, cooldown, proxy, device, challenge ledger')
+    .option('--probe', 'make one live read request to prove the session works')
+    .option('--reset', 'clear the resilience ledger (cooldowns, rate hits)')
+    .action(async (options) => {
+      const resilience = require('./resilience');
+      const fs = require('fs');
+      const checks = [];
+
+      if (options.reset) {
+        resilience.reset();
+        say.ok('resilience ledger cleared');
+        checks.push({ check: 'ledger', state: 'reset', detail: 'cooldowns and rate hits dropped' });
+      }
+
+      const session = client.sessionInfo();
+      checks.push({
+        check: 'session',
+        state: session ? 'ok' : 'missing',
+        detail: session ? `${session.username} — saved ${session.savedAt}` : 'run: insta login',
+      });
+      checks.push({
+        check: 'credentials',
+        state: require('./config').loadSession()?.auth ? 'remembered' : 'not stored',
+        detail: require('./config').loadSession()?.auth ? 'auto re-auth on session loss' : 'login --remember to enable',
+      });
+
+      const ledger = resilience.report();
+      checks.push({
+        check: 'cooldown',
+        state: ledger.cooldownSeconds ? 'cooling' : 'clear',
+        detail: ledger.cooldownSeconds ? `${ledger.cooldownSeconds}s — ${ledger.lastBlock}` : 'no active cooldown',
+      });
+      checks.push({ check: 'rate hits / hour', state: String(ledger.rateHitsLastHour), detail: `${ledger.rateLimitsSeen} total` });
+      checks.push({ check: 'writes / hour', state: String(ledger.writesLastHour), detail: `budget ${ledger.writesBudget}` });
+      checks.push({
+        check: 'proxy',
+        state: ledger.proxy || 'direct',
+        detail: ledger.proxyPoolSize ? `${ledger.proxyPoolSize}-slot pool` : 'single route',
+      });
+      checks.push({ check: 'device profiles', state: String(ledger.devices), detail: 'reused across logins' });
+      checks.push({
+        check: 'auto challenge',
+        state: ledger.autoChallenge ? 'on' : 'off',
+        detail: `${ledger.challengesSolved} solved`,
+      });
+      checks.push({
+        check: 'chrome',
+        state: require('./browser').findChrome() ? 'found' : 'missing',
+        detail: 'login --browser',
+      });
+      checks.push({
+        check: 'ffmpeg',
+        state: require('./publish').hasFfmpeg() ? 'found' : 'missing',
+        detail: 'video conversion + covers',
+      });
+
+      if (options.probe) {
+        try {
+          const me = await withClient(({ ig }) => ig.account.currentUser(), { quiet: true });
+          checks.push({ check: 'live probe', state: 'ok', detail: `@${me.username} answered` });
+        } catch (err) {
+          checks.push({ check: 'live probe', state: 'failed', detail: err.message.slice(0, 60) });
+        }
+      }
+
+      table(checks, [
+        { label: 'CHECK', value: (row) => row.check },
+        { label: 'STATE', value: (row) => row.state },
+        { label: 'DETAIL', value: (row) => row.detail },
+      ]);
+      if (isJson()) out(checks);
+    });
+
+  program
+    .command('safety')
+    .description('inspect or change the keep-alive layer that survives blocks')
+    .option('--reset', 'clear cooldowns, rate hits and proxy rotation')
+    .option('--show', 'print the current ledger (default)')
+    .option('--retries <n>', 'retry attempts per request')
+    .option('--cooldown <minutes>', 'first cooldown after a 429')
+    .option('--max-cooldown <minutes>', 'ceiling for the cooldown')
+    .option('--proxy <urls>', 'comma separated proxy pool, rotates on block')
+    .option('--budget <perHour>', 'max write actions per hour, 0 = unlimited')
+    .option('--no-rotate', 'do not rotate the proxy on a block')
+    .option('--no-auto-challenge', 'do not solve challenges automatically')
+    .action(async (options) => {
+      const resilience = require('./resilience');
+      const { setConfigPath } = require('./config');
+      if (options.retries) setConfigPath('safety.retries', Number(options.retries));
+      if (options.cooldown) setConfigPath('safety.cooldownMinutes', Number(options.cooldown));
+      if (options.maxCooldown) setConfigPath('safety.maxCooldownMinutes', Number(options.maxCooldown));
+      if (options.proxy) {
+        const pool = parseList(options.proxy);
+        setConfigPath('safety.proxyPool', pool);
+        if (pool[0]) setConfigPath('proxy', pool[0]);
+      }
+      if (options.budget !== undefined) setConfigPath('safety.maxWritesPerHour', Number(options.budget));
+      if (options.rotate === false) setConfigPath('safety.rotateOnBlock', false);
+      if (options.autoChallenge === false) setConfigPath('safety.autoChallenge', false);
+
+      if (options.reset) {
+        resilience.reset();
+        say.ok('ledger cleared');
+      }
+
+      const ledger = resilience.report();
+      table(
+        Object.entries(ledger).map(([key, value]) => ({ key, value: String(value) })),
+        [
+          { label: 'KNOB', value: (row) => row.key },
+          { label: 'VALUE', value: (row) => row.value },
+        ],
+      );
+      if (isJson()) out(ledger);
     });
 
   program

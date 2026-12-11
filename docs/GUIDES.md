@@ -305,6 +305,68 @@ in the window. `--json` on any of these pipes clean data into another script:
 insta --json insights --limit 30 | jq '.totals, .bestPost'
 ```
 
+## 9b. When the account gets blocked
+
+Four pushbacks, four answers, all automatic:
+
+```bash
+insta doctor                 # what state the account is in
+insta doctor --probe         # prove the session still answers
+insta unlock                 # checkpoint: code goes to email, then typed in
+insta unlock --review        # "this was me" — clears delta login reviews
+insta doctor --reset         # drop the cooldown ledger after a bad hour
+```
+
+**Rate limited.** A 429 writes a cooldown to `resilience.json` and the command waits it
+out instead of failing. Repeated hits inside the hour multiply the pause. To soften the
+whole account:
+
+```bash
+insta safety --cooldown 15 --max-cooldown 90
+insta safety --budget 30          # 30 writes/hour, hard cap
+insta config set delays.min=4000
+insta config set delays.max=12000
+```
+
+**Proxy pool.** Rotate routes on the first block:
+
+```bash
+insta safety --proxy "socks5://1.2.3.4:1080,socks5://5.6.7.8:1080"
+insta safety --no-rotate          # back to a single pinned route
+insta safety                      # see which route is live
+```
+
+**Challenge in the middle of a batch.** `autoChallenge` is on by default: the client
+calls the challenge API, picks email or sms, asks for the code in the terminal, verifies
+it, and the batch continues. Turn it off when you would rather handle it by hand:
+
+```bash
+insta safety --no-auto-challenge
+insta unlock
+```
+
+**Session dies mid-run.** With credentials remembered, nothing stops:
+
+```bash
+insta login -u you@mail.com -p 'secret' --remember
+```
+
+Without `--remember`, session loss still tells you to log in. The flag stores the
+credentials in `session.json` at mode `0600` in plain text, so only use it on a device
+you control.
+
+**A bad hour, then back to normal.** `insta doctor --reset` clears cooldowns and rate
+hits; the ledger starts clean.
+
+**Bulk work that must not get flagged.** Keep runs small, spread them, and check the
+ledger between them:
+
+```bash
+insta safety --budget 25
+insta bulk follow batch1.txt --limit 20
+insta doctor
+```
+
 ## 10. Troubleshooting
 
 | symptom | cause | fix |
@@ -324,6 +386,12 @@ insta --json insights --limit 30 | jq '.totals, .bestPost'
 | `nothing listening on 127.0.0.1:9222` | chrome not in debug mode | start it with `--remote-debugging-port=9222` |
 | `sessionid rejected` | cookie expired or wrong account | grab a fresh sessionid from devtools |
 | map shows `blocked` everywhere | session dead | `insta login --browser` again |
+| `challenge required` | instagram threw a checkpoint | `insta unlock`, or approve in the app and retry |
+| `rate limited` and it will not clear | cooldown ledger | `insta doctor` then `insta doctor --reset` |
+| `session expired` mid-run | cookies died | `insta login --remember`, then the run re-auths itself |
+| everything blocked at once | IP is burnt | `insta safety --proxy "socks5://a:1080,socks5://b:1080"` |
+| `cooldown ... left` | a 429 was recorded | let it run, or `insta doctor --reset` |
+| `challenge is a captcha` | solver cannot type an image | `insta login --browser`, clear it in the window |
 
 Debug a crash with the stack:
 
@@ -341,6 +409,8 @@ DEBUG=1 insta status
 ├── follow-log.json  every follow this tool made, timestamped
 ├── auto-state.json  answered message ids, follower snapshot
 ├── capabilities.json  last `insta map` report
+├── resilience.json    cooldowns, rate hits, proxy index, challenge history
+├── devices.json       device fingerprint per account, reused on every login
 ├── browser-profile/   private chrome profile used by `login --browser`
 ├── downloads/       default download target
 ├── tmp/             ffmpeg conversions and cover frames

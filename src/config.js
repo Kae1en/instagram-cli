@@ -53,6 +53,16 @@ const DEFAULTS = {
   download: { dir: PATHS.downloads },
   location: { lat: 0, lng: 0 },
   proxy: '',
+  // Keep-alive layer: retries, cooldowns, proxy pool, challenge handling.
+  safety: {
+    retries: 3,
+    cooldownMinutes: 10,
+    maxCooldownMinutes: 60,
+    maxWritesPerHour: 0,
+    proxyPool: [],
+    rotateOnBlock: true,
+    autoChallenge: true,
+  },
   locale: 'en_US',
 };
 

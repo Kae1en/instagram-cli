@@ -12,6 +12,7 @@ const {
 } = require('instagram-private-api');
 
 const { loadConfig, loadSession, saveSession, clearSession, PATHS } = require('./config');
+const resilience = require('./resilience');
 const browser = require('./browser');
 const { applyCookies } = browser;
 const { say, paint, out, pace } = require('./util');
@@ -43,9 +44,18 @@ async function askSecret(question) {
 
 function buildClient(config = loadConfig()) {
   const ig = new IgApiClient();
-  if (config.proxy) ig.state.proxyUrl = config.proxy;
+  // Proxy comes from the pool when one is configured, otherwise the single proxy.
+  resilience.applyProxy(ig, config);
   if (config.locale) ig.state.language = config.locale;
+  registerErrorChannels(ig);
   return ig;
+}
+
+// Swallow the library's unhandled error subjects; guard() owns error handling.
+function registerErrorChannels(ig) {
+  for (const channel of [ig.request?.error$, ig.request?.end$]) {
+    if (channel?.subscribe) channel.subscribe({ next: () => {}, error: () => {} });
+  }
 }
 
 function restoreSession(ig) {
@@ -59,11 +69,70 @@ async function persistSession(ig, username) {
   // serialize() is async — awaiting it is what actually writes the cookie jar.
   const state = await ig.state.serialize();
   delete state.constants;
+  const previous = loadSession();
   saveSession({
-    username: username || loadSession()?.username || null,
+    username: username || previous?.username || null,
     savedAt: new Date().toISOString(),
+    // Reused so a revived session looks like the same phone, not a new one.
+    auth: previous?.auth || null,
     state,
   });
+}
+
+// Opt-in credential memory so a dead session can re-authenticate without a prompt.
+// Stored 0600 in the session file, only when asked for.
+function rememberCredentials({ username, password }) {
+  if (!username || !password) return false;
+  const session = loadSession() || {};
+  saveSession({
+    ...session,
+    username,
+    auth: { username, password, method: String(username).includes('@') ? 'web' : 'api', savedAt: new Date().toISOString() },
+  });
+  return true;
+}
+
+function forgetCredentials() {
+  const session = loadSession();
+  if (!session) return false;
+  saveSession({ ...session, auth: null });
+  return true;
+}
+
+async function reauthenticate(config = loadConfig()) {
+  const session = loadSession();
+  const auth = session?.auth;
+  if (!auth?.username || !auth?.password) return null;
+  try {
+    const username = auth.username;
+    const ig = buildClient(config);
+    resilience.generateDevice(ig, username);
+    let user;
+    if (auth.method === 'web' || String(username).includes('@')) {
+      const result = await browser.webLogin({ identifier: username, password: auth.password, onTwoFactor: async () => ask('2FA code: ') });
+      const cookies = result.cookies;
+      const pk = result.user?.pk;
+      if (pk && !cookies.some((cookie) => cookie.name === 'ds_user_id')) {
+        cookies.push({ name: 'ds_user_id', value: String(pk), domain: '.instagram.com', secure: true });
+      }
+      await applyCookies(ig, cookies);
+      user = await ig.account.currentUser();
+    } else {
+      user = await ig.account.login(username, auth.password).catch(async (err) => {
+        if (err instanceof IgCheckpointError) {
+          await resilience.solveChallenge(ig, { ask });
+          return ig.account.currentUser();
+        }
+        throw err;
+      });
+    }
+    resilience.rememberDevice(ig, user.username || username);
+    await persistSession(ig, user.username || username);
+    rememberCredentials({ username, password: auth.password });
+    return { ig, user };
+  } catch (err) {
+    return null;
+  }
 }
 
 async function login({ username, password, config = loadConfig() }) {
@@ -73,7 +142,7 @@ async function login({ username, password, config = loadConfig() }) {
     return loginWithWeb({ identifier: username, password, config });
   }
   const ig = buildClient(config);
-  ig.state.generateDevice(username);
+  resilience.generateDevice(ig, username);
 
   let pass = password || process.env.INSTA_PASSWORD;
   if (!pass) pass = await askSecret(`password for ${username}: `);
@@ -115,6 +184,7 @@ async function login({ username, password, config = loadConfig() }) {
   }
 
   process.nextTick(() => ig.simulate.postLoginFlow().catch(() => {}));
+  resilience.rememberDevice(ig, result.username || username);
   await persistSession(ig, result.username || username);
   await ig.account.currentUser().catch(() => null);
   return { ig, user: result };
@@ -127,7 +197,7 @@ async function verifyCheckpoint({ username, code, config = loadConfig() }) {
   const name = username || session.username;
   if (!name) throw new Error('username required: insta verify -u <username>');
   const ig = buildClient(config);
-  ig.state.generateDevice(name);
+  resilience.generateDevice(ig, name);
   ig.state.deserialize(session.state);
   await ig.challenge.auto(true).catch(() => {});
   if (code) {
@@ -146,9 +216,10 @@ async function verifyCheckpoint({ username, code, config = loadConfig() }) {
 async function loginWithCookies({ cookies, username, config = loadConfig() }) {
   if (!cookies?.length) throw new Error('no cookies captured');
   const ig = buildClient(config);
-  ig.state.generateDevice(username || 'insta-session');
+  resilience.generateDevice(ig, username || 'insta-session');
   const info = await applyCookies(ig, cookies);
   const me = await ig.account.currentUser();
+  resilience.rememberDevice(ig, me.username || username || null);
   await persistSession(ig, me.username || username || null);
   return { ig, user: me, userId: info.userId, cookieCount: info.cookies };
 }
@@ -173,9 +244,10 @@ async function loginWithWeb({ identifier, password, config = loadConfig(), onTwo
   }
 
   const ig = buildClient(config);
-  ig.state.generateDevice(result.user?.username || String(identifier).split('@')[0]);
+  resilience.generateDevice(ig, result.user?.username || String(identifier).split('@')[0]);
   await applyCookies(ig, cookies);
   const me = await ig.account.currentUser();
+  resilience.rememberDevice(ig, me.username);
   await persistSession(ig, me.username);
   return { ig, user: me, method: 'web' };
 }
@@ -232,11 +304,32 @@ function explainError(err) {
 }
 
 // Every command runs through here: config, client, uniform error surface.
+// Every command runs through here: config, client, guard, uniform error surface.
+// guard() owns retries, cooldowns, proxy rotation, challenge solving and silent
+// re-authentication, so individual commands never carry that weight.
 async function withClient(fn, options = {}) {
   const config = options.config || loadConfig();
-  const ig = getClient({ config, requireSession: options.requireSession !== false });
+  let ig = getClient({ config, requireSession: options.requireSession !== false });
+  const askFn = options.ask || ask;
+
+  const onAuthLost = options.reauth === false
+    ? null
+    : async () => {
+        const restored = await reauthenticate(config);
+        if (!restored) return false;
+        ig = restored.ig;
+        return true;
+      };
+
   try {
-    return await fn({ ig, config });
+    return await resilience.guard(ig, () => fn({ ig, config, ask: askFn }), {
+      config,
+      label: options.label || 'request',
+      onAuthLost,
+      ask: askFn,
+      quiet: options.quiet,
+      budget: options.budget,
+    });
   } catch (err) {
     const explained = explainError(err);
     if (options.autoPace !== false) await pace({ min: 300, max: 900 }).catch(() => {});
@@ -257,6 +350,9 @@ module.exports = {
   buildClient,
   login,
   loginWithCookies,
+  rememberCredentials,
+  forgetCredentials,
+  reauthenticate,
   loginWithWeb,
   verifyCheckpoint,
   getClient,
