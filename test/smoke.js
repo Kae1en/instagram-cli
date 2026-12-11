@@ -222,6 +222,26 @@ test('applyCookies rejects cookies with no user id', async () => {
   await assert.rejects(() => browser.applyCookies(ig, [{ name: 'sessionid', value: 'x', domain: '.instagram.com' }]), /ds_user_id/);
 });
 
+test('bare insta opens the numbered menu', () => {
+  const bin = path.join(__dirname, '..', 'bin', 'insta.js');
+  const result = spawnSync(process.execPath, [bin], {
+    input: '0\n',
+    encoding: 'utf8',
+    env: { ...process.env, INSTA_CONFIG_DIR: process.env.INSTA_CONFIG_DIR, NO_COLOR: '1' },
+    timeout: 20000,
+  });
+  assert.match(result.stdout, /What are we doing\?/);
+  assert.match(result.stdout, /Direct messages/);
+  assert.equal(result.status, 0);
+});
+
+test('menu command is registered', () => {
+  const { buildProgram } = require('../src/cli');
+  const program = buildProgram();
+  const names = program.commands.map((command) => command.name());
+  assert.ok(names.includes('menu'), names.join(','));
+});
+
 test('config set writes nested values', () => {
   const { setConfigPath, loadConfig } = require('../src/config');
   setConfigPath('delays.min', '900');

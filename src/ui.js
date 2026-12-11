@@ -1,0 +1,525 @@
+'use strict';
+
+// The friendly face: one screen, numbered options, no flags to memorise.
+// Every entry shells out to the real command with inherited stdio, so prompts,
+// colours, tables and daemons behave exactly as they do from the shell.
+
+const readline = require('readline');
+const { stdin, stdout } = require('process');
+const { spawn } = require('child_process');
+const path = require('path');
+
+const { say, paint } = require('./util');
+const { loadConfig } = require('./config');
+
+const BIN = path.join(__dirname, '..', 'bin', 'insta.js');
+
+const rl = readline.createInterface({ input: stdin, output: stdout, terminal: Boolean(stdin.isTTY) });
+
+// Line queue: piped input arrives in one chunk, humans arrive one line at a time.
+// Both end up here, in order, so a prompt never loses a keystroke to a spawned child.
+const pending = [];
+const waiters = [];
+rl.on('line', (line) => {
+  if (waiters.length) waiters.shift()(line);
+  else pending.push(line);
+});
+
+function readLine() {
+  if (pending.length) return Promise.resolve(pending.shift());
+  return new Promise((resolve) => waiters.push(resolve));
+}
+
+// Commands that read stdin get it; everything else gets /dev/null so the menu keeps
+// its own input stream intact.
+const INTERACTIVE = new Set(['login', 'verify', 'unlock']);
+
+function rule(title) {
+  const width = 56;
+  const line = '─'.repeat(width);
+  stdout.write(`\n${paint('cyan', line)}\n`);
+  if (title) stdout.write(`${paint('bold', title)}\n${paint('cyan', line)}\n`);
+}
+
+// Numbered menu. Returns the chosen entry, or null when the user backs out.
+async function choose(title, items, { back = 'back', hint = '' } = {}) {
+  rule(title);
+  items.forEach((item, index) => {
+    const label = typeof item === 'string' ? item : item.label;
+    const note = typeof item === 'string' ? '' : item.note ? paint('dim', `  ${item.note}`) : '';
+    stdout.write(`${paint('magenta', String(index + 1).padStart(2, ' '))}. ${label}${note}\n`);
+  });
+  if (hint) stdout.write(paint('dim', hint) + '\n');
+  stdout.write(`${paint('magenta', ' 0')}. ${back}\n`);
+  while (true) {
+    stdout.write('\n> ');
+    const answer = (await readLine()).trim();
+    if (answer === '' || answer === '0' || /^q(uit)?$/i.test(answer)) return null;
+    const index = Number(answer);
+    if (Number.isInteger(index) && index >= 1 && index <= items.length) return items[index - 1];
+    say.warn(`pick 1-${items.length}, or 0 to go back`);
+  }
+}
+
+async function ask(question, { required = false, fallback = '' } = {}) {
+  while (true) {
+    stdout.write(`${question}${fallback ? paint('dim', ` [${fallback}]`) : ''}: `);
+    const answer = (await readLine()).trim();
+    if (answer) return answer;
+    if (fallback) return fallback;
+    if (!required) return '';
+    say.warn('needed');
+  }
+}
+
+async function askPassword(question) {
+  const original = rl._writeToOutput?.bind(rl);
+  if (stdin.isTTY) {
+    rl._writeToOutput = (chunk) => {
+      if (chunk.includes(question)) original(chunk);
+      else original('*');
+    };
+  }
+  try {
+    stdout.write(`${question}: `);
+    const answer = await readLine();
+    stdout.write('\n');
+    return answer;
+  } finally {
+    rl._writeToOutput = original;
+  }
+}
+
+async function confirm(question, fallback = false) {
+  stdout.write(`${question} ${paint('dim', fallback ? '[Y/n]' : '[y/N]')}: `);
+  const answer = (await readLine()).trim().toLowerCase();
+  if (!answer) return fallback;
+  return answer === 'y' || answer === 'yes';
+}
+
+// Runs a real command in this terminal. Returns the exit code, never throws.
+async function run(args) {
+  stdout.write(`\n${paint('dim', `insta ${args.join(' ')}`)}\n`);
+  const interactive = INTERACTIVE.has(args[0]);
+  const code = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [BIN, ...args], {
+      stdio: [interactive ? 'inherit' : 'ignore', 'inherit', 'inherit'],
+    });
+    child.on('exit', (value) => resolve(value ?? 0));
+    child.on('error', (err) => {
+      say.err(err.message);
+      resolve(1);
+    });
+  });
+  return code;
+}
+
+// --- screens -----------------------------------------------------------------
+
+async function accountScreen() {
+  while (true) {
+    const choice = await choose('Account', [
+      { label: 'status', note: 'followers, unread DMs, requests, stories' },
+      { label: 'log in', note: 'browser, handle or email + password' },
+      { label: 'who am i', note: 'session file' },
+      { label: 'endpoint map', note: 'what this account can reach' },
+      { label: 'doctor', note: 'session, cooldown, proxy, device' },
+      { label: 'unlock', note: 'clear a checkpoint' },
+      { label: 'log out' },
+    ]);
+    if (!choice) return;
+
+    if (choice.label === 'status') await run(['status']);
+    else if (choice.label === 'who am i') await run(['whoami']);
+    else if (choice.label === 'endpoint map') await run(['map', '--refresh']);
+    else if (choice.label === 'doctor') await run(['doctor', '--probe']);
+    else if (choice.label === 'unlock') await run(['unlock']);
+    else if (choice.label === 'log out') {
+      if (await confirm('log out and delete the session?')) await run(['logout']);
+    } else if (choice.label === 'log in') {
+      const identifier = await ask('username or email', { required: true });
+      const password = await askPassword('password (blank = let the browser ask)');
+      const args = ['login'];
+      if (identifier) args.push('-u', identifier);
+      if (password) args.push('-p', password);
+      if (await confirm('remember the credentials for auto re-login?', false)) args.push('--remember');
+      await run(args);
+    }
+  }
+}
+
+async function postScreen() {
+  while (true) {
+    const choice = await choose('Post', [
+      { label: 'reel', note: 'vertical video, optional music' },
+      { label: 'video', note: 'feed video' },
+      { label: 'photo', note: 'single image' },
+      { label: 'album', note: '2-10 items' },
+      { label: 'story', note: 'photo or video, 24h' },
+      { label: 'delete a post' },
+      { label: 'edit a caption' },
+      { label: 'repost something' },
+    ]);
+    if (!choice) return;
+
+    const label = choice.label;
+    if (label === 'delete a post') {
+      const media = await ask('post url, shortcode or id', { required: true });
+      if (await confirm('delete it?')) await run(['post', 'delete', media]);
+      continue;
+    }
+    if (label === 'edit a caption') {
+      const media = await ask('post url, shortcode or id', { required: true });
+      const caption = await ask('new caption', { required: true });
+      await run(['post', 'edit', media, '-c', caption]);
+      continue;
+    }
+    if (label === 'repost something') {
+      const media = await ask('post url, shortcode or id', { required: true });
+      const caption = await ask('caption (blank keeps the original)');
+      const args = ['post', 'repost', media];
+      if (caption) args.push('-c', caption);
+      if (await confirm('publish it as a reel?', false)) args.push('--as-reel');
+      await run(args);
+      continue;
+    }
+
+    const file = await ask('file path', { required: true });
+    const caption = await ask('caption');
+    const args = ['post', label, file];
+    if (caption) args.push('-c', caption);
+    if (label === 'reel') {
+      const music = await ask('music to attach (blank = none)');
+      if (music) args.push('--audio', music);
+    }
+    if (label === 'album') {
+      const more = await ask('more files, separated by spaces');
+      if (more) args.push(...more.split(/\s+/).filter(Boolean));
+    }
+    if (label === 'story') {
+      if (await confirm('close friends only?', false)) args.push('--close-friends');
+    }
+    await run(args);
+  }
+}
+
+async function feedScreen() {
+  while (true) {
+    const choice = await choose('Feed and reels', [
+      { label: 'timeline', note: 'your feed' },
+      { label: 'explore' },
+      { label: 'hashtag' },
+      { label: 'watch reels', note: 'dwell, optional likes' },
+      { label: 'view stories', note: 'your tray' },
+      { label: 'someone\'s posts' },
+      { label: 'post info' },
+    ]);
+    if (!choice) return;
+
+    if (choice.label === 'timeline') await run(['feed']);
+    else if (choice.label === 'explore') await run(['explore']);
+    else if (choice.label === 'hashtag') {
+      const tag = await ask('hashtag', { required: true });
+      await run(['tag', tag.replace(/^#/, '')]);
+    } else if (choice.label === 'watch reels') {
+      const count = await ask('how many', { fallback: '10' });
+      const likeChance = await ask('like probability 0-1', { fallback: '0.1' });
+      await run(['reels', 'watch', '--count', count, '--like-chance', likeChance]);
+    } else if (choice.label === 'view stories') {
+      await run(['stories', 'view', '--all']);
+    } else if (choice.label === "someone's posts") {
+      const user = await ask('username', { required: true });
+      await run(['posts', user]);
+    } else if (choice.label === 'post info') {
+      const media = await ask('post url, shortcode or id', { required: true });
+      await run(['info', media]);
+    }
+  }
+}
+
+async function engageScreen() {
+  while (true) {
+    const choice = await choose('Engage', [
+      { label: 'like a post' },
+      { label: 'unlike a post' },
+      { label: 'save a post' },
+      { label: 'write a comment' },
+      { label: 'read comments' },
+      { label: 'who liked a post' },
+      { label: 'saved posts' },
+    ]);
+    if (!choice) return;
+
+    if (choice.label === 'saved posts') {
+      await run(['saved']);
+      continue;
+    }
+    const media = await ask('post url, shortcode or id', { required: true });
+    if (choice.label === 'like a post') await run(['like', media]);
+    else if (choice.label === 'unlike a post') await run(['unlike', media]);
+    else if (choice.label === 'save a post') await run(['save', media]);
+    else if (choice.label === 'write a comment') {
+      const text = await ask('comment', { required: true });
+      await run(['comment', 'write', media, '-t', text]);
+    } else if (choice.label === 'read comments') await run(['comment', 'list', media]);
+    else if (choice.label === 'who liked a post') await run(['likers', media]);
+  }
+}
+
+async function dmScreen() {
+  while (true) {
+    const choice = await choose('Direct messages', [
+      { label: 'inbox' },
+      { label: 'open a thread' },
+      { label: 'send a message' },
+      { label: 'send a file' },
+      { label: 'search messages' },
+      { label: 'pending requests' },
+    ]);
+    if (!choice) return;
+
+    if (choice.label === 'inbox') {
+      await run(['dm', 'inbox']);
+      continue;
+    }
+    if (choice.label === 'search messages') {
+      const query = await ask('search for', { required: true });
+      await run(['dm', 'search', query]);
+      continue;
+    }
+    if (choice.label === 'pending requests') {
+      await run(['dm', 'pending']);
+      continue;
+    }
+
+    const who = await ask('username, id or thread id', { required: true });
+    if (choice.label === 'open a thread') await run(['dm', 'thread', who]);
+    else if (choice.label === 'send a message') {
+      const text = await ask('message', { required: true });
+      await run(['dm', 'send', who, '-t', text]);
+    } else if (choice.label === 'send a file') {
+      const file = await ask('file path', { required: true });
+      await run(['dm', 'send', who, '-f', file]);
+    }
+  }
+}
+
+async function socialScreen() {
+  while (true) {
+    const choice = await choose('Follow and unfollow', [
+      { label: 'follow someone' },
+      { label: 'unfollow someone' },
+      { label: 'bulk follow from a file' },
+      { label: 'bulk unfollow from a file' },
+      { label: 'my followers' },
+      { label: 'who i follow' },
+      { label: 'fans', note: 'follow you, you do not follow back' },
+      { label: 'ghosts', note: 'you follow, they do not follow back' },
+      { label: 'search people' },
+      { label: 'follow requests', note: 'private account' },
+    ]);
+    if (!choice) return;
+
+    const label = choice.label;
+    if (label === 'bulk follow from a file' || label === 'bulk unfollow from a file') {
+      const file = await ask('path to a file, one username per line', { required: true });
+      const limit = await ask('how many', { fallback: '30' });
+      const verb = label.startsWith('bulk follow') ? 'follow' : 'unfollow';
+      await run(['bulk', verb, file, '--limit', limit]);
+      continue;
+    }
+    if (label === 'my followers') { await run(['followers']); continue; }
+    if (label === 'who i follow') { await run(['following']); continue; }
+    if (label === 'fans') { await run(['fans']); continue; }
+    if (label === 'ghosts') { await run(['ghosts']); continue; }
+    if (label === 'follow requests') { await run(['requests']); continue; }
+    if (label === 'search people') {
+      const query = await ask('search for', { required: true });
+      await run(['people', 'search', query]);
+      continue;
+    }
+    if (label === 'follow someone') {
+      const user = await ask('username', { required: true });
+      await run(['follow', user]);
+      continue;
+    }
+    if (label === 'unfollow someone') {
+      const user = await ask('username', { required: true });
+      await run(['unfollow', user]);
+      continue;
+    }
+  }
+}
+
+async function downloadScreen() {
+  const choice = await choose('Download', [
+    { label: 'one or more posts' },
+    { label: 'everything from an account' },
+    { label: 'my saved posts' },
+  ]);
+  if (!choice) return;
+
+  if (choice.label === 'one or more posts') {
+    const media = await ask('post url, shortcode or id', { required: true });
+    const more = await ask('more, separated by spaces');
+    const args = ['download', media];
+    if (more) args.push(...more.split(/\s+/).filter(Boolean));
+    await run(args);
+  } else if (choice.label === "everything from an account") {
+    const user = await ask('username', { required: true });
+    const limit = await ask('how many posts', { fallback: '30' });
+    await run(['download', 'user', user, '--limit', limit]);
+  } else {
+    await run(['download', 'saved']);
+  }
+}
+
+async function scheduleScreen() {
+  while (true) {
+    const choice = await choose('Schedule', [
+      { label: 'queue a reel' },
+      { label: 'queue a photo' },
+      { label: 'queue a story' },
+      { label: 'list the queue' },
+      { label: 'remove a job' },
+      { label: 'start the scheduler', note: 'leave it running' },
+    ]);
+    if (!choice) return;
+
+    const label = choice.label;
+    if (label === 'list the queue') { await run(['schedule', 'list', '--all']); continue; }
+    if (label === 'remove a job') {
+      const id = await ask('job id', { required: true });
+      await run(['schedule', 'remove', id]);
+      continue;
+    }
+    if (label === 'start the scheduler') { await run(['schedule', 'run', '--poll', '30']); continue; }
+
+    const kind = label.split(' ').pop();
+    const file = await ask('file path', { required: true });
+    const caption = await ask('caption');
+    const at = await ask('when (YYYY-MM-DD HH:mm)', { required: true });
+    const repeat = await ask('repeat every (blank = once, e.g. 1d)');
+    const args = ['schedule', kind, file, '--at', at];
+    if (caption) args.push('-c', caption);
+    if (repeat) args.push('--repeat', repeat);
+    await run(args);
+  }
+}
+
+async function autoScreen() {
+  while (true) {
+    const choice = await choose('Automation', [
+      { label: 'reply to keyword DMs' },
+      { label: 'welcome new followers' },
+      { label: 'engage a hashtag' },
+      { label: 'unfollow old follows' },
+      { label: 'run everything', note: 'continuous autopilot' },
+      { label: 'show automation state' },
+    ]);
+    if (!choice) return;
+
+    const label = choice.label;
+    if (label === 'show automation state') { await run(['auto', 'state']); continue; }
+    if (label === 'run everything') { await run(['auto', 'run', '--interval', '60']); continue; }
+    if (label === 'unfollow old follows') {
+      const days = await ask('older than how many days', { fallback: '3' });
+      await run(['auto', 'unfollow', '--days', days]);
+      continue;
+    }
+    if (label === 'reply to keyword DMs') {
+      const keywords = await ask('keywords, comma separated', { fallback: '' });
+      const reply = await ask('reply text', { required: true });
+      const args = ['auto', 'reply', '-r', reply];
+      if (keywords) args.push('-k', keywords);
+      await run(args);
+      continue;
+    }
+    if (label === 'welcome new followers') {
+      const text = await ask('message', { required: true });
+      await run(['auto', 'welcome', '-t', text]);
+      continue;
+    }
+    if (label === 'engage a hashtag') {
+      const tag = await ask('hashtag', { required: true });
+      const comment = await ask('comment (blank = likes only)');
+      const args = ['auto', 'engage', tag.replace(/^#/, '')];
+      if (comment) args.push('-c', comment);
+      await run(args);
+    }
+  }
+}
+
+async function settingsScreen() {
+  while (true) {
+    const choice = await choose('Settings', [
+      { label: 'show config' },
+      { label: 'slower pacing', note: 'safer for new accounts' },
+      { label: 'normal pacing' },
+      { label: 'set a value', note: 'delays.min=4000' },
+      { label: 'safety ledger', note: 'cooldowns, proxy, budget' },
+      { label: 'reset config' },
+    ]);
+    if (!choice) return;
+
+    const label = choice.label;
+    if (label === 'show config') await run(['config', 'show']);
+    else if (label === 'slower pacing') {
+      await run(['config', 'set', 'delays.min=4000']);
+      await run(['config', 'set', 'delays.max=12000']);
+    } else if (label === 'normal pacing') {
+      await run(['config', 'set', 'delays.min=1500']);
+      await run(['config', 'set', 'delays.max=4500']);
+    } else if (label === 'set a value') {
+      const pair = await ask('key=value', { required: true });
+      await run(['config', 'set', pair]);
+    } else if (label === 'safety ledger') await run(['safety']);
+    else if (label === 'reset config') {
+      if (await confirm('reset config to defaults?')) await run(['config', 'reset']);
+    }
+  }
+}
+
+// --- main --------------------------------------------------------------------
+
+async function menu() {
+  const config = loadConfig();
+  rule('insta');
+  stdout.write(
+    paint('dim', `  ${config.auto?.replies?.length ? `${config.auto.replies.length} reply template(s)` : 'no automations set'} · delays ${config.delays.min}-${config.delays.max}ms\n`),
+  );
+
+  while (true) {
+    const choice = await choose('What are we doing?', [
+      { label: 'Account', note: 'status, login, doctor' },
+      { label: 'Post', note: 'reels, photos, stories, delete, repost' },
+      { label: 'Feed and reels', note: 'browse, watch, view stories' },
+      { label: 'Engage', note: 'like, save, comment' },
+      { label: 'Direct messages', note: 'inbox, send, search' },
+      { label: 'Follow and unfollow', note: 'single, bulk, fans, ghosts' },
+      { label: 'Download', note: 'posts, accounts, saved' },
+      { label: 'Schedule', note: 'queue posts, run the scheduler' },
+      { label: 'Automation', note: 'replies, welcome, autopilot' },
+      { label: 'Settings', note: 'config, pacing, safety' },
+    ], { back: 'quit' });
+
+    if (!choice) break;
+    const label = choice.label;
+    if (label === 'Account') await accountScreen();
+    else if (label === 'Post') await postScreen();
+    else if (label === 'Feed and reels') await feedScreen();
+    else if (label === 'Engage') await engageScreen();
+    else if (label === 'Direct messages') await dmScreen();
+    else if (label === 'Follow and unfollow') await socialScreen();
+    else if (label === 'Download') await downloadScreen();
+    else if (label === 'Schedule') await scheduleScreen();
+    else if (label === 'Automation') await autoScreen();
+    else if (label === 'Settings') await settingsScreen();
+  }
+
+  rule();
+  stdout.write(paint('dim', '  bench light off. `insta` brings it back.\n\n'));
+  rl.close();
+}
+
+module.exports = { menu, choose, ask, confirm, run };

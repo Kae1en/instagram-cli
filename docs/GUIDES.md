@@ -2,6 +2,40 @@
 
 Recipes that use the whole toolchain. Each one is copy-paste runnable.
 
+## 0. No flags, just numbers
+
+```bash
+insta
+```
+
+That is the whole interface. Pick a number, answer two or three prompts, the command
+runs. `0` backs out one level, `q` at the top quits. Every menu entry maps to a real
+command, so anything you learn in the menu you can script later.
+
+Typical minute:
+
+```
+> 2        Post
+  > 1      reel
+  file path: clips/launch.mp4
+  caption: new drop
+  music to attach: phonk
+```
+
+```
+> 5        Direct messages
+  > 1      inbox
+```
+
+```
+> 9        Automation
+  > 2      welcome new followers
+  message: thanks for following
+```
+
+`insta menu` is the same thing if you want to be explicit. Everything below is the
+flag form, for scripts and cron.
+
 ## 1. First run
 
 ```bash

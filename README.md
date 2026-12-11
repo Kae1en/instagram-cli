@@ -79,6 +79,35 @@ already JPEG/MP4 pass through untouched.
 | Chrome/Chromium (optional) | only for `insta login --browser`; termux: `pkg install chromium` |
 | ~/.config/instagram-cli | session, config, queue, logs (created on first run) |
 
+## Menu mode
+
+```bash
+insta            # opens the menu
+insta menu       # same thing, explicit
+```
+
+```
+────────────────────────────────────────────────────────
+What are we doing?
+────────────────────────────────────────────────────────
+ 1. Account  status, login, doctor
+ 2. Post  reels, photos, stories, delete, repost
+ 3. Feed and reels  browse, watch, view stories
+ 4. Engage  like, save, comment
+ 5. Direct messages  inbox, send, search
+ 6. Follow and unfollow  single, bulk, fans, ghosts
+ 7. Download  posts, accounts, saved
+ 8. Schedule  queue posts, run the scheduler
+ 9. Automation  replies, welcome, autopilot
+10. Settings  config, pacing, safety
+ 0. quit
+```
+
+Every entry asks only what it needs (`file path`, `caption`, `who`, `when`), then hands
+off to the same command layer. `0` goes back one level; `q` or `0` at the top quits.
+Nothing is hidden behind the menu that is not also a flag — the menu is a front door,
+not a different tool.
+
 ## Login
 
 Three ways in. All end with the same session file and a capability map.
@@ -170,7 +199,7 @@ Every command supports `--json` (machine output) and `--dry-run` (change nothing
 Both flags work before or after the subcommand.
 
 ```
-insta login | verify | logout | whoami | me | status | map | doctor | unlock | safety
+insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
@@ -472,6 +501,7 @@ src/download.js   media asset downloads
 src/schedule.js   queue, retries, daemon
 src/auto.js       reply, welcome, bulk DM, unfollow, autopilot
 src/report.js     status, insights, top posts
+src/ui.js         numbered menu, prompts, hands off to real commands
 src/resilience.js retries, cooldowns, proxy pool, challenge solver, device identity
 src/config.js     paths, config, session files
 src/util.js       pacing, id decoding, tables, colours

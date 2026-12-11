@@ -383,6 +383,14 @@ function buildProgram() {
     });
 
   program
+    .command('menu')
+    .description('open the numbered menu (same as running insta with no arguments)')
+    .action(async () => {
+      const { menu } = require('./ui');
+      await menu();
+    });
+
+  program
     .command('whoami')
     .description('show the saved session')
     .action(() => {
