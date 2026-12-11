@@ -10,22 +10,30 @@ const { spawn } = require('child_process');
 const path = require('path');
 
 const { say, paint } = require('./util');
-const { loadConfig } = require('./config');
+const { loadConfig, loadSession } = require('./config');
 
 const BIN = path.join(__dirname, '..', 'bin', 'insta.js');
 
-const rl = readline.createInterface({ input: stdin, output: stdout, terminal: Boolean(stdin.isTTY) });
-
-// Line queue: piped input arrives in one chunk, humans arrive one line at a time.
-// Both end up here, in order, so a prompt never loses a keystroke to a spawned child.
+// The reader is created on first use, not at import time: requiring this module
+// (tests, tooling) must not attach a live handle to stdin.
+let rl = null;
 const pending = [];
 const waiters = [];
-rl.on('line', (line) => {
-  if (waiters.length) waiters.shift()(line);
-  else pending.push(line);
-});
+
+function input() {
+  if (rl) return rl;
+  rl = readline.createInterface({ input: stdin, output: stdout, terminal: Boolean(stdin.isTTY) });
+  // Line queue: piped input arrives in one chunk, humans arrive one line at a time.
+  // Both end up here, in order, so a prompt never loses a keystroke to a spawned child.
+  rl.on('line', (line) => {
+    if (waiters.length) waiters.shift()(line);
+    else pending.push(line);
+  });
+  return rl;
+}
 
 function readLine() {
+  input();
   if (pending.length) return Promise.resolve(pending.shift());
   return new Promise((resolve) => waiters.push(resolve));
 }
@@ -34,27 +42,31 @@ function readLine() {
 // its own input stream intact.
 const INTERACTIVE = new Set(['login', 'verify', 'unlock']);
 
-function rule(title) {
+function rule(title, subtitle = '') {
   const width = 56;
-  const line = '─'.repeat(width);
-  stdout.write(`\n${paint('cyan', line)}\n`);
-  if (title) stdout.write(`${paint('bold', title)}\n${paint('cyan', line)}\n`);
+  stdout.write(`\n${paint('cyan', '─'.repeat(width))}\n`);
+  if (title) {
+    stdout.write(`${paint('bold', ` ${title}`)}\n`);
+    if (subtitle) stdout.write(`${paint('dim', ` ${subtitle}`)}\n`);
+    stdout.write(`${paint('cyan', '─'.repeat(width))}\n`);
+  }
 }
 
 // Numbered menu. Returns the chosen entry, or null when the user backs out.
-async function choose(title, items, { back = 'back', hint = '' } = {}) {
-  rule(title);
+async function choose(title, items, { back = 'back', hint = '', subtitle = '' } = {}) {
+  rule(title, subtitle);
   items.forEach((item, index) => {
     const label = typeof item === 'string' ? item : item.label;
-    const note = typeof item === 'string' ? '' : item.note ? paint('dim', `  ${item.note}`) : '';
-    stdout.write(`${paint('magenta', String(index + 1).padStart(2, ' '))}. ${label}${note}\n`);
+    const note = typeof item === 'string' ? '' : item.note;
+    stdout.write(` ${paint('cyan', String(index + 1).padStart(2, ' '))}  ${paint('bold', label)}\n`);
+    if (note) stdout.write(`     ${paint('dim', note)}\n`);
   });
-  if (hint) stdout.write(paint('dim', hint) + '\n');
-  stdout.write(`${paint('magenta', ' 0')}. ${back}\n`);
+  if (hint) stdout.write(` ${paint('dim', hint)}\n`);
+  stdout.write(` ${paint('cyan', ' 0')}  ${back}\n`);
   while (true) {
-    stdout.write('\n> ');
+    stdout.write(`\n${paint('cyan', 'insta')} ${paint('dim', '›')} `);
     const answer = (await readLine()).trim();
-    if (answer === '' || answer === '0' || /^q(uit)?$/i.test(answer)) return null;
+    if (answer === '0' || /^q(uit)?$/i.test(answer)) return null;
     const index = Number(answer);
     if (Number.isInteger(index) && index >= 1 && index <= items.length) return items[index - 1];
     say.warn(`pick 1-${items.length}, or 0 to go back`);
@@ -65,6 +77,7 @@ async function ask(question, { required = false, fallback = '' } = {}) {
   while (true) {
     stdout.write(`${question}${fallback ? paint('dim', ` [${fallback}]`) : ''}: `);
     const answer = (await readLine()).trim();
+    if (/^q(uit)?$/i.test(answer)) return null;
     if (answer) return answer;
     if (fallback) return fallback;
     if (!required) return '';
@@ -97,9 +110,13 @@ async function confirm(question, fallback = false) {
   return answer === 'y' || answer === 'yes';
 }
 
+function displayCommand(args) {
+  return args.map((arg, index) => (index > 0 && args[index - 1] === '-p' ? '••••••••' : arg)).join(' ');
+}
+
 // Runs a real command in this terminal. Returns the exit code, never throws.
 async function run(args) {
-  stdout.write(`\n${paint('dim', `insta ${args.join(' ')}`)}\n`);
+  stdout.write(`\n${paint('dim', `insta ${displayCommand(args)}`)}\n`);
   const interactive = INTERACTIVE.has(args[0]);
   const code = await new Promise((resolve) => {
     const child = spawn(process.execPath, [BIN, ...args], {
@@ -111,6 +128,7 @@ async function run(args) {
       resolve(1);
     });
   });
+  stdout.write(code === 0 ? `${paint('green', ' ✓ done')}\n` : `${paint('yellow', ` ! stopped (exit ${code})`)}\n`);
   return code;
 }
 
@@ -142,7 +160,6 @@ async function accountScreen() {
       const args = ['login'];
       if (identifier) args.push('-u', identifier);
       if (password) args.push('-p', password);
-      if (await confirm('remember the credentials for auto re-login?', false)) args.push('--remember');
       await run(args);
     }
   }
@@ -185,6 +202,7 @@ async function postScreen() {
     }
 
     const file = await ask('file path', { required: true });
+    if (!file) continue;
     const caption = await ask('caption');
     const args = ['post', label, file];
     if (caption) args.push('-c', caption);
@@ -196,8 +214,15 @@ async function postScreen() {
       const more = await ask('more files, separated by spaces');
       if (more) args.push(...more.split(/\s+/).filter(Boolean));
     }
-    if (label === 'story') {
-      if (await confirm('close friends only?', false)) args.push('--close-friends');
+    if (label === 'story' && (await confirm('close friends only?', false))) {
+      args.push('--close-friends');
+    }
+    const at = await ask('publish at (blank = now, YYYY-MM-DD HH:mm)');
+    if (at) {
+      args[0] = 'schedule';
+      args.push('--at', at);
+      const repeat = await ask('repeat (blank = once, e.g. 1d)');
+      if (repeat) args.push('--repeat', repeat);
     }
     await run(args);
   }
@@ -378,7 +403,9 @@ async function scheduleScreen() {
   while (true) {
     const choice = await choose('Schedule', [
       { label: 'queue a reel' },
+      { label: 'queue a video' },
       { label: 'queue a photo' },
+      { label: 'queue an album' },
       { label: 'queue a story' },
       { label: 'list the queue' },
       { label: 'remove a job' },
@@ -397,11 +424,18 @@ async function scheduleScreen() {
 
     const kind = label.split(' ').pop();
     const file = await ask('file path', { required: true });
+    if (!file) continue;
     const caption = await ask('caption');
-    const at = await ask('when (YYYY-MM-DD HH:mm)', { required: true });
-    const repeat = await ask('repeat every (blank = once, e.g. 1d)');
-    const args = ['schedule', kind, file, '--at', at];
+    const args = ['schedule', kind, file];
+    if (kind === 'album') {
+      const more = await ask('more files, separated by spaces', { required: true });
+      if (more) args.push(...more.split(/\s+/).filter(Boolean));
+    }
     if (caption) args.push('-c', caption);
+    const at = await ask('when (YYYY-MM-DD HH:mm)', { required: true });
+    if (!at) continue;
+    args.push('--at', at);
+    const repeat = await ask('repeat every (blank = once, e.g. 1d)');
     if (repeat) args.push('--repeat', repeat);
     await run(args);
   }
@@ -472,7 +506,7 @@ async function settingsScreen() {
       await run(['config', 'set', 'delays.max=4500']);
     } else if (label === 'set a value') {
       const pair = await ask('key=value', { required: true });
-      await run(['config', 'set', pair]);
+      if (pair) await run(['config', 'set', pair]);
     } else if (label === 'safety ledger') await run(['safety']);
     else if (label === 'reset config') {
       if (await confirm('reset config to defaults?')) await run(['config', 'reset']);
@@ -482,44 +516,54 @@ async function settingsScreen() {
 
 // --- main --------------------------------------------------------------------
 
-async function menu() {
+function overview() {
+  const session = loadSession();
   const config = loadConfig();
-  rule('insta');
-  stdout.write(
-    paint('dim', `  ${config.auto?.replies?.length ? `${config.auto.replies.length} reply template(s)` : 'no automations set'} · delays ${config.delays.min}-${config.delays.max}ms\n`),
-  );
+  let pending = 0;
+  try {
+    pending = require('./schedule').listJobs().length;
+  } catch {
+    /* queue is optional */
+  }
+  const account = session?.username ? `@${session.username}` : 'not logged in';
+  const recovery = session?.auth ? ' · auto-recovery on' : '';
+  return `${account}${recovery} · ${pending} scheduled · ${config.delays.min}-${config.delays.max}ms pacing`;
+}
+
+async function menu() {
+  const screens = {
+    Account: accountScreen,
+    Post: postScreen,
+    'Feed and reels': feedScreen,
+    Engage: engageScreen,
+    'Direct messages': dmScreen,
+    'Follow and unfollow': socialScreen,
+    Download: downloadScreen,
+    Schedule: scheduleScreen,
+    Automation: autoScreen,
+    Settings: settingsScreen,
+  };
 
   while (true) {
-    const choice = await choose('What are we doing?', [
+    const choice = await choose('insta', [
       { label: 'Account', note: 'status, login, doctor' },
-      { label: 'Post', note: 'reels, photos, stories, delete, repost' },
+      { label: 'Post', note: 'publish now or later · reels, photos, stories' },
       { label: 'Feed and reels', note: 'browse, watch, view stories' },
       { label: 'Engage', note: 'like, save, comment' },
       { label: 'Direct messages', note: 'inbox, send, search' },
       { label: 'Follow and unfollow', note: 'single, bulk, fans, ghosts' },
       { label: 'Download', note: 'posts, accounts, saved' },
-      { label: 'Schedule', note: 'queue posts, run the scheduler' },
+      { label: 'Schedule', note: 'queue and run scheduled posts' },
       { label: 'Automation', note: 'replies, welcome, autopilot' },
       { label: 'Settings', note: 'config, pacing, safety' },
-    ], { back: 'quit' });
+    ], { back: 'quit', subtitle: overview(), hint: 'number to open · 0 to quit · q cancels a prompt' });
 
     if (!choice) break;
-    const label = choice.label;
-    if (label === 'Account') await accountScreen();
-    else if (label === 'Post') await postScreen();
-    else if (label === 'Feed and reels') await feedScreen();
-    else if (label === 'Engage') await engageScreen();
-    else if (label === 'Direct messages') await dmScreen();
-    else if (label === 'Follow and unfollow') await socialScreen();
-    else if (label === 'Download') await downloadScreen();
-    else if (label === 'Schedule') await scheduleScreen();
-    else if (label === 'Automation') await autoScreen();
-    else if (label === 'Settings') await settingsScreen();
+    await screens[choice.label]();
   }
 
-  rule();
-  stdout.write(paint('dim', '  bench light off. `insta` brings it back.\n\n'));
-  rl.close();
+  stdout.write(`\n${paint('dim', '  closed. run `insta` to return.')}\n\n`);
+  rl?.close();
 }
 
-module.exports = { menu, choose, ask, confirm, run };
+module.exports = { menu, choose, ask, confirm, run, displayCommand };

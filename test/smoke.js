@@ -230,7 +230,8 @@ test('bare insta opens the numbered menu', () => {
     env: { ...process.env, INSTA_CONFIG_DIR: process.env.INSTA_CONFIG_DIR, NO_COLOR: '1' },
     timeout: 20000,
   });
-  assert.match(result.stdout, /What are we doing\?/);
+  assert.match(result.stdout, /number to open/);
+  assert.match(result.stdout, /scheduled/);
   assert.match(result.stdout, /Direct messages/);
   assert.equal(result.status, 0);
 });

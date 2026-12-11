@@ -96,23 +96,38 @@ insta menu       # same thing, explicit
 
 ```
 ────────────────────────────────────────────────────────
-What are we doing?
+ insta
+ @account · auto-recovery on · 3 scheduled · 1500-4500ms pacing
 ────────────────────────────────────────────────────────
- 1. Account  status, login, doctor
- 2. Post  reels, photos, stories, delete, repost
- 3. Feed and reels  browse, watch, view stories
- 4. Engage  like, save, comment
- 5. Direct messages  inbox, send, search
- 6. Follow and unfollow  single, bulk, fans, ghosts
- 7. Download  posts, accounts, saved
- 8. Schedule  queue posts, run the scheduler
- 9. Automation  replies, welcome, autopilot
-10. Settings  config, pacing, safety
- 0. quit
+  1  Account
+     status, login, doctor
+  2  Post
+     publish now or later · reels, photos, stories
+  3  Feed and reels
+     browse, watch, view stories
+  4  Engage
+     like, save, comment
+  5  Direct messages
+     inbox, send, search
+  6  Follow and unfollow
+     single, bulk, fans, ghosts
+  7  Download
+     posts, accounts, saved
+  8  Schedule
+     queue and run scheduled posts
+  9  Automation
+     replies, welcome, autopilot
+ 10  Settings
+     config, pacing, safety
+ number to open · 0 to quit · q cancels a prompt
+  0  quit
 ```
 
-Every entry asks only what it needs (`file path`, `caption`, `who`, `when`), then hands
-off to the same command layer. `0` goes back one level; `q` or `0` at the top quits.
+Every entry asks only what it needs, then hands off to the same command layer.
+`0` goes back one level; `q` cancels a prompt. Posting accepts either an immediate
+caption or a publication date, so publishing and scheduling share one flow. Commands
+finish with a visible success/failure marker and passwords are never echoed in the
+equivalent command line.
 Nothing is hidden behind the menu that is not also a flag — the menu is a front door,
 not a different tool.
 

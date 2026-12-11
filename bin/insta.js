@@ -1,9 +1,6 @@
 #!/usr/bin/env node
 'use strict';
 
-const { buildProgram } = require('../src/cli');
-const { setJsonMode, setDryRun } = require('../src/util');
-
 // A closed pager (`insta doctor | head`) is not a command failure.
 for (const stream of [process.stdout, process.stderr]) {
   stream.on('error', (error) => {
@@ -13,11 +10,16 @@ for (const stream of [process.stdout, process.stderr]) {
 
 async function main() {
   // `insta` with no arguments opens the numbered menu instead of dumping help.
+  // cli.js pulls in the Instagram client, so it is loaded only for real commands:
+  // the menu opens instantly on a phone without paying that cost first.
   if (process.argv.length === 2) {
     const { menu } = require('../src/ui');
     await menu();
     return;
   }
+
+  const { buildProgram } = require('../src/cli');
+  const { setJsonMode, setDryRun } = require('../src/util');
 
   const program = buildProgram();
   program.hook('preAction', (thisCommand, actionCommand) => {
