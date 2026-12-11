@@ -344,7 +344,7 @@ insta --json insights --limit 30 | jq '.totals, .bestPost'
 
 ## 9b. When the account gets blocked
 
-Four pushbacks, four answers, all automatic:
+Six pushbacks, six answers, all automatic:
 
 ```bash
 insta doctor                 # what state the account is in
@@ -352,6 +352,7 @@ insta doctor --probe         # prove the session still answers
 insta unlock                 # checkpoint: code goes to email, then typed in
 insta unlock --review        # "this was me" — clears delta login reviews
 insta doctor --reset         # drop the cooldown ledger after a bad hour
+insta trace --recent 20 --errors   # exactly which calls were refused, and why
 ```
 
 **Rate limited.** A 429 writes a cooldown to `resilience.json` and the command waits it
@@ -363,6 +364,25 @@ insta safety --cooldown 15 --max-cooldown 90
 insta safety --budget 30          # 30 writes/hour, hard cap
 insta config set delays.min=4000
 insta config set delays.max=12000
+```
+
+**Flagged action** (`feedback_required`, `spam`, `sentry_block`). The action is refused,
+the session is fine. The client cools down briefly, rotates the proxy and widens that
+endpoint class's gap, then continues. Check what the client learned:
+
+```bash
+insta safety                      # gaps per class, hit counts
+insta trace --recent 20 --errors  # the refused call and its status
+insta safety --reset-pacing       # forget learned gaps, keep cooldowns
+```
+
+**Pacing that learns.** Every class — read, write, dm, upload, login — keeps its own gap.
+A refusal widens it by 1.8×; clean answers narrow it 4% at a time back to the floor. The
+write and dm floors follow `delays.max`, so raising that setting slows the transport, not
+just one command:
+
+```bash
+insta config set delays.max 9000
 ```
 
 **Proxy pool.** Rotate routes on the first block:
@@ -428,6 +448,9 @@ insta doctor
 | everything blocked at once | IP is burnt | `insta safety --proxy "socks5://a:1080,socks5://b:1080"` |
 | `cooldown ... left` | a 429 was recorded | let it run, or `insta doctor --reset` |
 | `challenge is a captcha` | solver cannot type an image | `insta login --browser`, clear it in the window |
+| `instagram flagged this action` | spam/feedback block, session alive | let the cooldown run; `insta safety` shows the widened gap |
+| everything suddenly slow | pacing learned a block | `insta safety` then `insta safety --reset-pacing` |
+| need to know what the client calls | — | `insta trace`, `insta trace --recent 20 --errors` |
 
 Debug a crash with the stack:
 
@@ -446,6 +469,9 @@ DEBUG=1 insta status
 ├── auto-state.json  answered message ids, follower snapshot
 ├── capabilities.json  last `insta map` report
 ├── resilience.json    cooldowns, rate hits, proxy index, challenge history
+├── pacing.json        learned request gap per endpoint class
+├── trace.json         last 400 calls: shape, status, latency (no values)
+├── routes.json        aggregated endpoint map that `insta trace` prints
 ├── devices.json       device fingerprint per account, reused on every login
 ├── browser-profile/   private chrome profile used by `login --browser`
 ├── downloads/       default download target

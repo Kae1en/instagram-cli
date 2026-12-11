@@ -13,6 +13,7 @@ const {
 
 const { loadConfig, loadSession, saveSession, clearSession, PATHS } = require('./config');
 const resilience = require('./resilience');
+const trace = require('./trace');
 const browser = require('./browser');
 const { applyCookies } = browser;
 const { say, paint, out, pace } = require('./util');
@@ -49,6 +50,9 @@ function buildClient(config = loadConfig()) {
   resilience.applyProxy(ig, config);
   if (config.locale) ig.state.language = config.locale;
   registerErrorChannels(ig);
+  // Every call is recorded and paced from this point on: the trace map learns
+  // endpoint shapes, the pacer applies what the last run learned about limits.
+  trace.attach(ig);
   return ig;
 }
 

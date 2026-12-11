@@ -14,6 +14,9 @@ const PATHS = {
   followLog: path.join(ROOT, 'follow-log.json'),
   autoState: path.join(ROOT, 'auto-state.json'),
   capabilities: path.join(ROOT, 'capabilities.json'),
+  trace: path.join(ROOT, 'trace.json'),
+  routes: path.join(ROOT, 'routes.json'),
+  pacing: path.join(ROOT, 'pacing.json'),
   downloads: path.join(ROOT, 'downloads'),
   tmp: path.join(ROOT, 'tmp'),
   log: path.join(ROOT, 'insta.log'),
@@ -62,6 +65,7 @@ const DEFAULTS = {
     proxyPool: [],
     rotateOnBlock: true,
     autoChallenge: true,
+    pacing: true,
   },
   locale: 'en_US',
 };

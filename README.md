@@ -37,10 +37,14 @@ know exactly what the account can reach.
 - [Scheduling](#scheduling)
 - [Automation](#automation)
 - [Reporting](#reporting)
+- [Surviving blocks](#surviving-blocks)
+- [Reverse-engineered request map](#reverse-engineered-request-map)
+- [Adaptive pacing](#adaptive-pacing)
 - [Configuration](#configuration)
 - [How it works](#how-it-works)
 - [Tests](#tests)
 - [Guides](docs/GUIDES.md)
+- [Call surface](docs/REVERSE.md)
 - [Limits and honest notes](#limits-and-honest-notes)
 - [License](#license)
 
@@ -118,7 +122,7 @@ insta menu       # same thing, explicit
   9  Automation
      replies, welcome, autopilot
  10  Settings
-     config, pacing, safety
+     config, pacing, safety, request map
  number to open · 0 to quit · q cancels a prompt
   0  quit
 ```
@@ -222,7 +226,7 @@ Every command supports `--json` (machine output) and `--dry-run` (change nothing
 Both flags work before or after the subcommand.
 
 ```
-insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety
+insta menu | login | verify | logout | whoami | me | status | map | doctor | unlock | safety | trace
 insta config show | set <key=value> | reset | path
 
 insta post photo|video|reel|album|story|delete|edit|repost
@@ -430,24 +434,27 @@ insta --json insights --limit 30 | jq '.totals, .bestPost'
 
 ## Surviving blocks
 
-Instagram pushes back in four ways. All four are handled inside `withClient`, so no
+Instagram pushes back in six ways. All of them are handled inside `withClient`, so no
 command has to think about them.
 
 | pushback | what happens |
 |---|---|
-| `429` / "wait a few minutes" | cooldown is written to `resilience.json`, the command sleeps it out, the proxy rotates |
+| `429` / "wait a few minutes" | cooldown is written to `resilience.json`, the command sleeps it out, the proxy rotates, the class gap widens |
 | `login_required` / dead session | silent re-authentication, then the original call retries |
 | `challenge_required` / checkpoint | challenge solver picks email or sms, sends the code, verifies it |
+| `feedback_required` / `spam` / `sentry_block` | the action is flagged, not the session: short cooldown, proxy rotation, pacing widens, retry |
 | `media_needs_reupload` / 5xx / network reset | bounded retry with exponential backoff, then the upload is redone |
+| captcha | reported cleanly instead of looping — clear it in the app or relog in with `--browser` |
 
 ```bash
-insta doctor            # session, cooldown, proxy, device, chrome, ffmpeg
+insta doctor            # session, cooldown, proxy, device, pacing, endpoint map
 insta doctor --probe    # one live read request to prove the session
 insta doctor --reset    # wipe cooldowns and rate hits
 insta unlock            # clear a checkpoint: picks email/sms automatically
 insta unlock --code 123456
 insta unlock --review   # answer "this was me"
-insta safety            # current keep-alive ledger
+insta safety            # current keep-alive ledger + learned pacing gaps
+insta safety --reset-pacing   # forget learned gaps, keep the cooldown ledger
 ```
 
 **Cooldowns are persistent.** A 429 writes a timestamp to disk, so a daemon restart
@@ -480,6 +487,42 @@ session loss still says `run: insta login`.
 ```bash
 insta login -u you@mail.com -p 'secret'
 insta safety --retries 5 --cooldown 5 --max-cooldown 30
+```
+
+## Reverse-engineered request map
+
+Every call is recorded at the one seam the library has — `request.send` — so the client
+can show exactly what it asks Instagram for, and what came back.
+
+```bash
+insta trace                     # endpoint map: method, route, class, calls, failures, latency
+insta trace --recent 20         # plus the newest 20 calls
+insta trace --recent 20 --errors  # only the calls that failed
+insta trace --clear             # wipe the map and the learned pacing
+```
+
+Ids and tokens are normalised (`/api/v1/media/:id/like`), only key names are stored, never
+values, so the trace is safe to paste anywhere. See
+[`docs/REVERSE.md`](docs/REVERSE.md) for the full call surface: signing, headers, state
+adoption and the failure taxonomy.
+
+## Adaptive pacing
+
+Instagram never publishes its limits, so the client learns them from its own answers.
+Every request belongs to a class — `read`, `write`, `dm`, `upload`, `login` — and waits at
+least that class's gap before it leaves the phone.
+
+- a `429`, `feedback_required` or `spam` widens the class gap by 1.8× (capped at 15 min)
+- each clean answer narrows it by 4%, never below the floor
+- the write floor follows `delays.max`, so `insta config set delays.max 9000` slows the
+  transport itself, not just the command that called `pace()`
+- gaps persist in `pacing.json`, so autopilot, the scheduler and a restarted shell inherit
+  what the last run learned
+
+```bash
+insta safety                     # learned gaps per class, with hit counts
+insta safety --no-pacing         # disable adaptive spacing
+insta config set delays.max 9000 # raise the write floor
 ```
 
 ## Configuration
@@ -526,15 +569,21 @@ src/auto.js       reply, welcome, bulk DM, unfollow, autopilot
 src/report.js     status, insights, top posts
 src/ui.js         numbered menu, prompts, hands off to real commands
 src/resilience.js retries, cooldowns, proxy pool, challenge solver, device identity
+src/pacing.js     learned per-class request spacing
+src/trace.js      request recorder, endpoint map, `insta trace`
 src/config.js     paths, config, session files
 src/util.js       pacing, id decoding, tables, colours
 ```
 
-Every write goes through a randomised delay window from `config.delays`. Bulk commands
-add their own cap. Errors from the library are mapped to actionable messages: 429 asks
-you to widen the delays, a dead session asks you to log in, a challenge asks you to
-verify. `--json` prints one JSON document per invocation; `--dry-run` resolves targets
-and prints the plan without touching the account.
+Every request is recorded at the library's single `request.send` seam (`src/trace.js`) and
+spaced by the learned gap for its class (`src/pacing.js`) before it leaves the phone.
+On top of that, every write goes through a randomised delay window from `config.delays`.
+Bulk commands add their own cap. Errors from the library are classified once in
+`src/resilience.js` and mapped to actionable behaviour: a 429 writes a persistent cooldown
+and rotates the proxy, a flagged action eases off without failing the session, a dead
+session re-authenticates silently, a challenge is solved with the code Instagram sent.
+`--json` prints one JSON document per invocation; `--dry-run` resolves targets and prints
+the plan without touching the account.
 
 ## Tests
 

@@ -41,6 +41,27 @@ test('classify maps the four failure shapes', () => {
   assert.equal(resilience.classify(igError(400, { message: 'bad request' })).kind, 'fatal');
 });
 
+test('classify separates soft blocks from checkpoints and private accounts', () => {
+  assert.equal(resilience.classify(igError(400, { message: 'feedback_required' })).kind, 'softblock');
+  assert.equal(resilience.classify(igError(400, { error_type: 'sentry_block' })).kind, 'softblock');
+  assert.equal(resilience.classify(igError(400, { spam: true })).kind, 'softblock');
+  assert.equal(resilience.classify(igError(403, { message: 'Not authorized to view user' })).kind, 'fatal');
+  assert.equal(resilience.classify(igError(403, { message: 'challenge_required' })).kind, 'challenge');
+});
+
+test('guard eases off a flagged action and records it', async () => {
+  resilience.reset();
+  const ig = fakeIg();
+  await assert.rejects(
+    () => resilience.guard(ig, async () => {
+      throw igError(400, { message: 'feedback_required' });
+    }, { quiet: true, config: { ...DEFAULTS, safety: { ...DEFAULTS.safety, retries: 0 } } }),
+    /flagged this action/,
+  );
+  assert.equal(resilience.report().softBlocksSeen, 1);
+  resilience.reset();
+});
+
 test('retry-after header wins over the default cooldown', () => {
   resilience.reset();
   resilience.noteRateLimit({ retryAfter: 3000, cooldownMinutes: 10 });

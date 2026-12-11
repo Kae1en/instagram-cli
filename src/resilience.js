@@ -74,27 +74,40 @@ function classify(err) {
   const body = err?.response?.body || {};
   const status = err?.response?.statusCode || 0;
   const message = String(body.message || body.error_type || err?.message || err || '');
+  const errorType = String(body.error_type || '');
   const code = err?.code || '';
+  const text = `${message} ${errorType}`;
 
-  if (status === 429 || /please wait a few minutes|rate.?limit|too many requests/i.test(message)) {
+  if (status === 429 || /please wait a few minutes|rate.?limit|too many requests/i.test(text)) {
     return { kind: 'rate', status, message, retryAfter: parseRetryAfter(err) };
   }
   if (status === 400 || status === 401) {
-    if (/login_required|not logged in|user_has_logged_out|session/i.test(message)) {
+    if (/login_required|not logged in|user_has_logged_out|session/i.test(text)) {
       return { kind: 'auth', status, message };
     }
   }
   if (
-    status === 403 ||
-    /challenge_required|checkpoint_required|challenge/i.test(message) ||
-    body.error_type === 'checkpoint_challenge_required'
+    /challenge_required|checkpoint_required|challenge/i.test(text) ||
+    body.error_type === 'checkpoint_challenge_required' ||
+    (status === 403 && /challenge|checkpoint/i.test(text))
   ) {
     return { kind: 'challenge', status, message };
   }
-  if (/media_needs_reupload|transcode|upload failed|media_upload/i.test(message)) {
+  // Instagram's soft refusals: the action is flagged, not the session. Cooling
+  // down and widening the class gap clears these; re-login does not.
+  if (
+    body.spam ||
+    /feedback_required|sentry_block|consent_required|action_blocked|spam|try again later/i.test(text)
+  ) {
+    return { kind: 'softblock', status, message };
+  }
+  if (status === 403 && /not authorized to view user|private/i.test(text)) {
+    return { kind: 'fatal', status, message: 'private account' };
+  }
+  if (/media_needs_reupload|transcode|upload failed|media_upload/i.test(text)) {
     return { kind: 'upload', status, message };
   }
-  if (status >= 500 || TRANSIENT_CODES.has(code) || /socket hang up|network|timeout|aborted/i.test(message)) {
+  if (status >= 500 || TRANSIENT_CODES.has(code) || /socket hang up|network|timeout|aborted/i.test(text)) {
     return { kind: 'transient', status, message };
   }
   return { kind: 'fatal', status, message };
@@ -348,6 +361,23 @@ async function guard(ig, run, options = {}) {
         throw new Error('challenge required — rerun with: insta unlock');
       }
 
+      if (kind === 'softblock') {
+        noteRateLimit({
+          cooldownMinutes: Math.min(cfg.cooldownMinutes, 5),
+          maxCooldownMinutes: cfg.maxCooldownMinutes,
+          message,
+        });
+        const state = load();
+        state.stats.softBlocks = (state.stats.softBlocks || 0) + 1;
+        save(state);
+        if (cfg.rotateOnBlock) rotateProxy(ig, config);
+        if (attempt > cfg.retries) break;
+        const wait = backoffMs(attempt, 4000, 5 * 60000);
+        if (!quiet) say.warn(`${label}: action flagged (${message.slice(0, 50)}) — easing off ${Math.round(wait / 1000)}s`);
+        await sleep(wait);
+        continue;
+      }
+
       if (kind === 'upload' || kind === 'transient') {
         if (attempt > cfg.retries) break;
         const wait = backoffMs(attempt);
@@ -363,6 +393,9 @@ async function guard(ig, run, options = {}) {
   const { kind, message } = classify(lastError);
   if (kind === 'rate') {
     throw new Error(`rate limited by instagram — ledger says cool down, retry later (${message})`);
+  }
+  if (kind === 'softblock') {
+    throw new Error(`instagram flagged this action (${message.slice(0, 60)}) — cooldown saved, retry later`);
   }
   throw lastError;
 }
@@ -438,6 +471,7 @@ function report(config = loadConfig()) {
     proxyPoolSize: cfg.proxyPool.length,
     challengesSolved: state.stats.challengesSolved || 0,
     rateLimitsSeen: state.stats.rateLimits || 0,
+    softBlocksSeen: state.stats.softBlocks || 0,
     requests: state.stats.requests || 0,
     writesLastHour: (state.writesThisHour || []).filter((at) => now - at < 3600000).length,
     writesBudget: cfg.maxWritesPerHour || 'unlimited',

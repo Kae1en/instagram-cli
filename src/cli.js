@@ -307,6 +307,26 @@ function buildProgram() {
         detail: `${ledger.challengesSolved} solved`,
       });
       checks.push({
+        check: 'soft blocks',
+        state: String(ledger.softBlocksSeen),
+        detail: 'flagged actions, cooled down automatically',
+      });
+      const pacingReport = require('./pacing').report();
+      const widest = pacingReport.classes
+        .filter((row) => row.kind !== 'other')
+        .sort((a, b) => b.gapSeconds - a.gapSeconds)[0];
+      checks.push({
+        check: 'pacing',
+        state: pacingReport.enabled ? 'adaptive' : 'off',
+        detail: widest ? `${widest.kind} gap ${widest.gapSeconds}s (learned ${widest.hits})` : 'default floors',
+      });
+      const routes = require('./trace').summary();
+      checks.push({
+        check: 'endpoint map',
+        state: `${routes.length} route(s)`,
+        detail: 'insta trace',
+      });
+      checks.push({
         check: 'chrome',
         state: require('./browser').findChrome() ? 'found' : 'missing',
         detail: 'login --browser',
@@ -335,6 +355,25 @@ function buildProgram() {
     });
 
   program
+    .command('trace')
+    .description('reverse-engineered request map: endpoints, classes, cadence and instagram answers')
+    .option('--recent <n>', 'also list the newest N calls', '0')
+    .option('--errors', 'with --recent, only failed calls')
+    .option('--clear', 'wipe the recorded map and learned pacing')
+    .action((options) => {
+      const trace = require('./trace');
+      if (options.clear) {
+        trace.clear();
+        out({ cleared: true, trace: trace.TRACE, routes: trace.ROUTES });
+        if (!isJson()) say.ok('trace and learned pacing cleared');
+        return;
+      }
+      trace.flush();
+      const printed = trace.print({ limit: Number(options.recent) || 0, errorsOnly: Boolean(options.errors) });
+      if (isJson()) out(printed || { routes: [], recent: [] });
+    });
+
+  program
     .command('safety')
     .description('inspect or change the keep-alive layer that survives blocks')
     .option('--reset', 'clear cooldowns, rate hits and proxy rotation')
@@ -346,8 +385,11 @@ function buildProgram() {
     .option('--budget <perHour>', 'max write actions per hour, 0 = unlimited')
     .option('--no-rotate', 'do not rotate the proxy on a block')
     .option('--no-auto-challenge', 'do not solve challenges automatically')
+    .option('--no-pacing', 'do not space requests by endpoint class')
+    .option('--reset-pacing', 'forget the learned gaps, keep cooldowns')
     .action(async (options) => {
       const resilience = require('./resilience');
+      const pacing = require('./pacing');
       const { setConfigPath } = require('./config');
       if (options.retries) setConfigPath('safety.retries', Number(options.retries));
       if (options.cooldown) setConfigPath('safety.cooldownMinutes', Number(options.cooldown));
@@ -360,15 +402,23 @@ function buildProgram() {
       if (options.budget !== undefined) setConfigPath('safety.maxWritesPerHour', Number(options.budget));
       if (options.rotate === false) setConfigPath('safety.rotateOnBlock', false);
       if (options.autoChallenge === false) setConfigPath('safety.autoChallenge', false);
+      if (options.pacing === false) setConfigPath('safety.pacing', false);
 
       if (options.reset) {
         resilience.reset();
         say.ok('ledger cleared');
       }
+      if (options.resetPacing) {
+        pacing.reset();
+        say.ok('learned gaps cleared — endpoints restart at their floors');
+      }
 
-      const ledger = resilience.report();
+      const ledger = { ...resilience.report(), pacing: pacing.report() };
       table(
-        Object.entries(ledger).map(([key, value]) => ({ key, value: String(value) })),
+        Object.entries(ledger).map(([key, value]) => ({
+          key,
+          value: typeof value === 'object' ? JSON.stringify(value) : String(value),
+        })),
         [
           { label: 'KNOB', value: (row) => row.key },
           { label: 'VALUE', value: (row) => row.value },
@@ -1380,6 +1430,9 @@ function buildProgram() {
           likeChance: Number(options.likeChance),
           unfollowDays: options.unfollowDays ? Number(options.unfollowDays) : undefined,
           once: Boolean(options.once),
+          // A dead session mid-run is re-authenticated from the stored password
+          // and the loops keep going on the fresh client.
+          reauth: async () => (await client.reauthenticate())?.ig || null,
         }),
       );
       out(result);

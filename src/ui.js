@@ -492,6 +492,7 @@ async function settingsScreen() {
       { label: 'normal pacing' },
       { label: 'set a value', note: 'delays.min=4000' },
       { label: 'safety ledger', note: 'cooldowns, proxy, budget' },
+      { label: 'reverse-engineered map', note: 'endpoints, classes, pacing gaps' },
       { label: 'reset config' },
     ]);
     if (!choice) return;
@@ -508,6 +509,7 @@ async function settingsScreen() {
       const pair = await ask('key=value', { required: true });
       if (pair) await run(['config', 'set', pair]);
     } else if (label === 'safety ledger') await run(['safety']);
+    else if (label === 'reverse-engineered map') await run(['trace', '--recent', '5']);
     else if (label === 'reset config') {
       if (await confirm('reset config to defaults?')) await run(['config', 'reset']);
     }
