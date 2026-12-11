@@ -196,6 +196,27 @@ Password handling: `-p`, `$INSTA_PASSWORD`, or a hidden prompt. `--browser` need
 only for the autofill; `--sessionid` and `--attach` on an already-logged-in browser
 never see it.
 
+### If the password login is refused
+
+Instagram answers a bad or flagged login with a one-line reason now, and the CLI offers
+the route that always works from a phone:
+
+```
+✗ instagram says the password is wrong — check it and retry, or log in with: insta login --sessionid <id>
+! no browser needed: log in once in the app or a browser, then copy the sessionid cookie.
+sessionid (blank to stop):
+```
+
+Where each refusal leads:
+
+| refusal | what it means | do this |
+|---|---|---|
+| `the password is wrong` | password or handle/email mismatch | recheck, or use `--sessionid` |
+| `checkpoint required` | new device/login review | approve in the app, or `--sessionid` |
+| `rate limited` | too many attempts | wait a few minutes, or `--sessionid` |
+| `flagged this login as automation` | Instagram wants a human login | log in once in a browser, then `--sessionid` |
+| `rejected the login (http 400)` | no reason given by the server | try `--browser`, or `--sessionid` |
+
 `--sessionid` takes one value: it fetches `csrftoken` from the homepage and the user id
 from the web `current_user` endpoint, so you do not have to hunt for three cookies.
 

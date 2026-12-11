@@ -97,6 +97,7 @@ function buildProgram() {
       let ig;
       let captured = null;
       let authMethod = 'password';
+      let methodOverride = null;
       // Browser by default when Chrome exists. --api forces the web/API login route.
       const wantsBrowser =
         options.browser ||
@@ -157,9 +158,29 @@ function buildProgram() {
         user = result.user;
         ig = result.ig;
       } else {
-        const result = await client.login({ username: options.username, password: options.password });
-        user = result.user;
-        ig = result.ig;
+        try {
+          const result = await client.login({ username: options.username, password: options.password });
+          user = result.user;
+          ig = result.ig;
+        } catch (err) {
+          // No browser and the password route refused: offer the one route that always
+          // works from a phone — paste the sessionid cookie — instead of dead-ending.
+          if (isJson() || !process.stdin.isTTY) throw err;
+          say.warn(err.message);
+          say.dim('no browser needed: log in once in the app or a browser, then copy the sessionid cookie.');
+          const sid = String(await client.ask('sessionid (blank to stop): ')).trim();
+          if (!sid) throw err;
+          const resolved = await browser.resolveSessionid(sid).catch(() => ({}));
+          const cookies = browser.sessionidCookies(sid, {
+            csrftoken: resolved.csrf,
+            ds_user_id: resolved.userId,
+          });
+          const result = await client.loginWithCookies({ cookies, username: resolved.username || options.username });
+          user = result.user;
+          ig = result.ig;
+          methodOverride = 'sessionid';
+          say.ok(`sessionid accepted — @${user.username}`);
+        }
       }
 
       const pass = options.password || process.env.INSTA_PASSWORD;
@@ -170,7 +191,8 @@ function buildProgram() {
         say.warn('--remember needs -p or $INSTA_PASSWORD; nothing stored');
       }
 
-      if (options.sessionid) authMethod = 'sessionid';
+      if (methodOverride) authMethod = methodOverride;
+      else if (options.sessionid) authMethod = 'sessionid';
       else if (options.cookies) authMethod = 'cookies';
       else if (options.attach) authMethod = 'attach';
       else if (wantsBrowser) authMethod = captured ? 'browser' : 'web';

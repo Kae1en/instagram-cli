@@ -183,7 +183,9 @@ test('session file round-trips through disk', async () => {
 
 test('encPassword uses the browser envelope instagram expects', () => {
   const value = browser.encPassword('hunter2');
-  assert.match(value, /^#PWD_INSTAGRAM_BROWSER:0:\d{10}:hunter2$/);
+  // The password inside the envelope is base64; raw text is refused by the endpoint.
+  assert.match(value, /^#PWD_INSTAGRAM_BROWSER:0:\d{10}:aHVudGVyMg==$/);
+  assert.equal(Buffer.from(value.split(':')[3], 'base64').toString('utf8'), 'hunter2');
 });
 
 test('set-cookie lines parse into jars with attributes', () => {

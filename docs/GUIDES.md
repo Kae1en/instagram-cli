@@ -478,6 +478,8 @@ insta doctor
 | everything blocked at once | IP is burnt | `insta safety --proxy "socks5://a:1080,socks5://b:1080"` |
 | `cooldown ... left` | a 429 was recorded | let it run, or `insta doctor --reset` |
 | `challenge is a captcha` | solver cannot type an image | `insta login --browser`, clear it in the window |
+| `instagram rejected the login` | password route refused, no browser | `insta login --sessionid <id>` (copy the cookie from the app/browser) |
+| `the password is wrong` on a password you know | handle/email mismatch, or the account needs a human login | try `--browser`, then `--sessionid` |
 | `instagram flagged this action` | spam/feedback block, session alive | let the cooldown run; `insta safety` shows the widened gap |
 | everything suddenly slow | pacing learned a block | `insta safety` then `insta safety --reset-pacing` |
 | need to know what the client calls | — | `insta trace`, `insta trace --recent 20 --errors` |

@@ -81,3 +81,22 @@ test('bad credentials do not fall through to another login route', async (t) => 
   );
   assert.deepEqual(calls, ['web']);
 });
+
+test('login refusals are explained with the next step to take', () => {
+  assert.match(
+    browser.loginFailure({ status: 400, body: { message: 'bad_password' } }).message,
+    /password is wrong.*--sessionid/,
+  );
+  assert.match(
+    browser.loginFailure({ status: 403, body: { checkpoint_url: 'https://www.instagram.com/challenge/' } }).message,
+    /checkpoint required.*challenge/,
+  );
+  assert.match(
+    browser.loginFailure({ status: 429, body: {} }).message,
+    /rate limited/,
+  );
+  assert.match(
+    browser.loginFailure({ status: 400, body: { authenticated: false } }).message,
+    /rejected the login \(http 400\).*--browser.*--sessionid/,
+  );
+});

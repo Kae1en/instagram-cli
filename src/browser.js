@@ -364,9 +364,53 @@ async function applyCookies(ig, cookies) {
 }
 
 
-function encPassword(password) {
-  // instagram's web login expects this exact envelope, not the raw password.
-  return `#PWD_INSTAGRAM_BROWSER:0:${Math.floor(Date.now() / 1000)}:${password}`;
+function encPassword(password, at = Date.now()) {
+  // instagram's web login expects the browser envelope, and the password inside it
+  // is base64 — sending it raw is what makes the endpoint answer "login rejected".
+  const stamp = Math.floor(at / 1000);
+  const encoded = Buffer.from(String(password), 'utf8').toString('base64');
+  return `#PWD_INSTAGRAM_BROWSER:0:${stamp}:${encoded}`;
+}
+
+// Turns instagram's refusal into the next thing to type, instead of "login rejected".
+function loginFailure({ status = 0, body = {} } = {}) {
+  const message = String(body.message || '');
+  const type = String(body.error_type || '');
+  const text = `${message} ${type}`.trim();
+
+  if (body.checkpoint_url || /challenge|checkpoint/i.test(text)) {
+    return new Error(
+      `checkpoint required${body.checkpoint_url ? ` — open ${body.checkpoint_url} in the app` : ''} — ` +
+        'clear it in the Instagram app, or log in with: insta login --sessionid <id>',
+    );
+  }
+  if (status === 429 || /rate.?limit|too many requests|please wait/i.test(text)) {
+    return new Error(
+      'instagram rate limited the login — wait a few minutes and retry, or use: insta login --sessionid <id>',
+    );
+  }
+  if (/bad_password|password/i.test(text)) {
+    return new Error(
+      'instagram says the password is wrong — check it and retry, or log in with: insta login --sessionid <id>',
+    );
+  }
+  if (/invalid_user|not found|no user|unsupported_user/i.test(text)) {
+    return new Error(
+      'instagram does not know that handle/email — try the exact handle, or log in with: insta login --sessionid <id>',
+    );
+  }
+  if (/spam|feedback_required|sentry|action_blocked/i.test(text)) {
+    return new Error(
+      'instagram flagged this login as automation — do it once in the app (or a browser), then: insta login --sessionid <id>',
+    );
+  }
+  if (/two_factor/i.test(text) && !body.two_factor_required) {
+    return new Error('2FA is on for this account — rerun and enter the code, or use: insta login --browser');
+  }
+  const reason = message || type || `http ${status}`;
+  return new Error(
+    `instagram rejected the login (${reason}) — try: insta login --browser, or insta login --sessionid <id>`,
+  );
 }
 
 function parseSetCookie(line) {
@@ -402,6 +446,8 @@ async function webLogin({ identifier, password, onTwoFactor }) {
     'content-type': 'application/x-www-form-urlencoded',
     'x-csrftoken': csrf,
     'x-ig-app-id': APP_ID,
+    'x-ig-www-claim': '0',
+    'x-asbd-id': '129477',
     'x-requested-with': 'XMLHttpRequest',
     'x-instagram-ajax': '1',
     referer: 'https://www.instagram.com/accounts/login/',
@@ -444,7 +490,7 @@ async function webLogin({ identifier, password, onTwoFactor }) {
       _csrftoken: csrf,
     });
     if (!second.body?.authenticated && !second.body?.logged_in_user) {
-      throw new Error(second.body?.message || '2FA verification failed');
+      throw loginFailure({ status: second.status, body: second.body });
     }
     return {
       cookies: [...homeCookies, ...attempt.cookies, ...second.cookies],
@@ -453,7 +499,7 @@ async function webLogin({ identifier, password, onTwoFactor }) {
   }
 
   if (body.checkpoint_url || body.message === 'challenge_required') {
-    throw new Error('checkpoint required for this login — use: insta login --browser');
+    throw loginFailure({ status: attempt.status, body });
   }
   if (body.authenticated && (body.user || body.logged_in_user)) {
     return {
@@ -462,8 +508,7 @@ async function webLogin({ identifier, password, onTwoFactor }) {
     };
   }
 
-  const reason = body.message || (body.authenticated === false ? 'authentication failed' : `login rejected (${attempt.status})`);
-  throw new Error(reason);
+  throw loginFailure({ status: attempt.status, body });
 }
 
 // Fills handle/email and password, then submits. Returns which fields it filled.
@@ -578,6 +623,7 @@ module.exports = {
   loginWithAttachedBrowser,
   parseCookieHeader,
   encPassword,
+  loginFailure,
   extractSetCookies,
   webLogin,
   resolveSessionid,
