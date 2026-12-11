@@ -1,0 +1,7 @@
+node_modules/
+.venv/
+*.log
+downloads/
+.session.json
+.session.json.*
+AGENTS.md

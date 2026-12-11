@@ -1,0 +1,1137 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { Command } = require('commander');
+
+const { loadConfig, saveConfig, setConfigPath, PATHS, DEFAULTS } = require('./config');
+const { say, out, parseList, table, formatDate, human, paint, ensureFile, readLines, isDryRun } = require('./util');
+const client = require('./client');
+const publisher = require('./publish');
+const actions = require('./actions');
+const social = require('./social');
+const dm = require('./dm');
+const feed = require('./feed');
+const download = require('./download');
+const schedule = require('./schedule');
+const report = require('./report');
+const auto = require('./auto');
+
+const VERSION = require('../package.json').version;
+
+function withClient(fn) {
+  return client.withClient(fn);
+}
+
+function printPublish(result) {
+  if (result.dryRun) {
+    say.warn(`dry run — would publish ${result.type || 'media'}`);
+    out(result);
+    return;
+  }
+  const url = result.code ? `https://www.instagram.com/p/${result.code}/` : null;
+  say.ok(`${result.type} published${url ? ` → ${url}` : ''}`);
+  if (result.audio) say.dim(`music: ${result.audio}`);
+  out(result);
+}
+
+async function resolveTagIds(ig, names) {
+  const ids = [];
+  for (const name of names) {
+    ids.push(String((await social.resolveUser(ig, name)).pk));
+  }
+  return ids;
+}
+
+async function resolvePlace(ig, name, config) {
+  if (!name) return null;
+  const place = await publisher.findLocation(ig, name, config.location || { lat: 0, lng: 0 });
+  if (!place) say.warn(`no location match for "${name}" — posting without location`);
+  return place;
+}
+
+function printUsers(users) {
+  if (!users.length) {
+    say.dim('nobody');
+    return;
+  }
+  social.printUsers(users);
+}
+
+function buildProgram() {
+  const program = new Command();
+  program
+    .name('insta')
+    .description('Instagram from the terminal — posts, reels, stories, DMs, automation, downloads, scheduling')
+    .version(VERSION)
+    .option('--json', 'machine readable output')
+    .option('-n, --dry-run', 'show what would happen, change nothing')
+    .showHelpAfterError();
+
+  // ---------------------------------------------------------------- auth
+  // Global flags are accepted after the subcommand too: `insta like x --dry-run`.
+  const addGlobals = (command) => {
+    command.option('--json', 'machine readable output');
+    command.option('-n, --dry-run', 'change nothing');
+    for (const child of command.commands) addGlobals(child);
+  };
+
+  program
+    .command('login')
+    .description('log in and save the session')
+    .option('-u, --username <username>', 'instagram username')
+    .option('-p, --password <password>', 'password (else prompt or $INSTA_PASSWORD)')
+    .action(async (options) => {
+      const { user } = await client.login({
+        username: options.username,
+        password: options.password,
+      });
+      say.ok(`logged in as @${user.username}`);
+      out({ ok: true, username: user.username, session: PATHS.session });
+    });
+
+  program
+    .command('verify')
+    .description('finish a checkpoint login with the code instagram sent')
+    .option('-u, --username <username>', 'username')
+    .option('-c, --code <code>', 'security code')
+    .action(async (options) => {
+      const result = await client.verifyCheckpoint({ username: options.username, code: options.code });
+      out(result);
+      if (result.ok) say.ok(`verified @${result.user}`);
+      else say.warn(result.state?.challenge?.challenge_type || 'checkpoint still open');
+    });
+
+  program
+    .command('logout')
+    .description('end the session and delete it locally')
+    .action(async () => {
+      await client.logout();
+      say.ok('logged out');
+      out({ ok: true });
+    });
+
+  program
+    .command('whoami')
+    .description('show the saved session')
+    .action(() => {
+      const info = client.sessionInfo();
+      if (!info) {
+        say.warn('no session — run: insta login -u <username>');
+        out({ loggedIn: false });
+        return;
+      }
+      say.info(`session for @${info.username} saved ${formatDate(info.savedAt)}`);
+      out({ loggedIn: true, ...info });
+    });
+
+  program
+    .command('status')
+    .description('account health: followers, inbox, requests, stories')
+    .action(async () => {
+      const data = await withClient(({ ig }) => report.status(ig));
+      if (require('./util').isJson()) {
+        out(data);
+        return;
+      }
+      say.head(`@${data.account.username}`);
+      say.dim(
+        `${data.account.followers} followers · ${data.account.following} following · ${data.account.posts} posts · ${data.account.private ? 'private' : 'public'}`,
+      );
+      say.dim(
+        `inbox ${data.inbox.threads} threads / ${data.inbox.unread} unread · ${data.inbox.pending} requests · ${data.followRequests} follow requests · ${data.activeStories} active story items`,
+      );
+      out(data);
+    });
+
+  program
+    .command('me')
+    .description('your profile as instagram reports it')
+    .action(async () => {
+      const me = await withClient(({ ig }) => report.accountSummary(ig));
+      say.head(`@${me.username}${me.verified ? ' ✓' : ''}`);
+      say.dim(`${human(me.followers)} followers · ${human(me.following)} following · ${human(me.posts)} posts`);
+      if (me.bio) say.dim(me.bio);
+      out(me);
+    });
+
+  // ---------------------------------------------------------------- config
+  const config = program.command('config').description('read or change settings');
+  config
+    .command('show', { isDefault: true })
+    .description('print the merged config')
+    .action(() => {
+      const current = loadConfig();
+      if (require('./util').isJson()) out(current);
+      else {
+        say.head(`config ${PATHS.config}`);
+        out(current);
+      }
+    });
+  config
+    .command('set <pair>')
+    .description('set a value, e.g. insta config set delays.min=800')
+    .action((pair) => {
+      const index = pair.indexOf('=');
+      if (index === -1) throw new Error('expected key=value');
+      const key = pair.slice(0, index);
+      const value = pair.slice(index + 1);
+      const result = setConfigPath(key, value);
+      say.ok(`set ${key}`);
+      out(result);
+    });
+  config
+    .command('reset')
+    .description('restore defaults')
+    .action(() => {
+      saveConfig(DEFAULTS);
+      say.ok('config reset');
+      out(DEFAULTS);
+    });
+  config
+    .command('path')
+    .description('print config directory')
+    .action(() => out({ dir: PATHS.root, config: PATHS.config, session: PATHS.session }));
+
+  // ---------------------------------------------------------------- post
+  const post = program.command('post').description('publish photos, videos, reels, albums, stories');
+
+  post
+    .command('photo <file>')
+    .description('upload a photo with caption')
+    .option('-c, --caption <text>', 'caption', '')
+    .option('-l, --location <name>', 'location name')
+    .option('-u, --user-tags <users>', 'tag users, comma separated')
+    .action(async (file, options) => {
+      const result = await withClient(async ({ ig, config }) => {
+        const tagIds = await resolveTagIds(ig, parseList(options.userTags));
+        return publisher.postPhoto(ig, {
+          file,
+          caption: options.caption,
+          location: await resolvePlace(ig, options.location, config),
+          userTags: tagIds,
+        });
+      });
+      printPublish(result);
+    });
+
+  post
+    .command('video <file>')
+    .description('upload a feed video')
+    .option('-c, --caption <text>', 'caption', '')
+    .option('--cover <file>', 'custom cover image')
+    .option('-l, --location <name>', 'location name')
+    .action(async (file, options) => {
+      const result = await withClient(async ({ ig, config }) =>
+        publisher.postVideo(ig, {
+          file,
+          caption: options.caption,
+          cover: options.cover,
+          location: await resolvePlace(ig, options.location, config),
+        }),
+      );
+      printPublish(result);
+    });
+
+  post
+    .command('reel <file>')
+    .description('upload a reel, optionally with instagram music')
+    .option('-c, --caption <text>', 'caption', '')
+    .option('--cover <file>', 'custom cover image')
+    .option('-a, --audio <query>', 'attach a track by search query')
+    .option('--mute-audio', 'mute the original audio track')
+    .action(async (file, options) => {
+      const result = await withClient(async ({ ig }) => {
+        let audio = null;
+        if (options.audio) {
+          audio = await publisher.findAudio(ig, options.audio);
+          if (!audio) say.warn(`no track matched "${options.audio}" — posting without music`);
+          else say.info(`music: ${audio.title} — ${audio.artist}`);
+        }
+        return publisher.postVideo(ig, {
+          file,
+          caption: options.caption,
+          cover: options.cover,
+          reel: true,
+          audio,
+          muteAudio: options.muteAudio,
+        });
+      });
+      printPublish(result);
+    });
+
+  post
+    .command('album <files...>')
+    .description('upload a carousel (2-10 photos/videos)')
+    .option('-c, --caption <text>', 'caption', '')
+    .option('-l, --location <name>', 'location name')
+    .action(async (files, options) => {
+      if (files.length < 2) throw new Error('album needs at least 2 files');
+      if (files.length > 10) throw new Error('album caps at 10 files');
+      const result = await withClient(async ({ ig, config }) =>
+        publisher.postAlbum(ig, {
+          files,
+          caption: options.caption,
+          location: await resolvePlace(ig, options.location, config),
+        }),
+      );
+      printPublish(result);
+    });
+
+  post
+    .command('story <file>')
+    .description('post a photo or video story')
+    .option('--close-friends', 'share to close friends only')
+    .option('--to <users>', 'send to specific users instead of the story tray')
+    .action(async (file, options) => {
+      const result = await withClient(async ({ ig }) => {
+        const recipients = parseList(options.to);
+        const pks = [];
+        for (const name of recipients) pks.push(String((await social.resolveUser(ig, name)).pk));
+        return publisher.postStory(ig, {
+          file,
+          closeFriends: options.closeFriends,
+          shareTo: pks,
+        });
+      });
+      printPublish(result);
+    });
+
+  post
+    .command('delete <media>')
+    .description('delete one of your posts')
+    .action(async (media) => {
+      const result = await withClient(({ ig }) => actions.deletePost(ig, media));
+      say.ok(`deleted ${result.pk}${result.dryRun ? ' (dry run)' : ''}`);
+      out(result);
+    });
+
+  post
+    .command('edit <media>')
+    .description('rewrite the caption on a post')
+    .requiredOption('-c, --caption <text>', 'new caption')
+    .action(async (media, options) => {
+      const result = await withClient(({ ig }) => actions.editCaption(ig, { media, caption: options.caption }));
+      say.ok(`caption updated on ${result.pk}`);
+      out(result);
+    });
+
+  post
+    .command('repost <media>')
+    .description('re-upload someone else\'s post with credit')
+    .option('-c, --caption <text>', 'caption override')
+    .option('--no-credit', 'skip the author credit')
+    .option('--as-reel', 'publish a video as a reel')
+    .action(async (media, options) => {
+      const result = await withClient(({ ig }) =>
+        actions.repost(ig, { media, caption: options.caption, credit: options.credit, asReel: options.asReel }),
+      );
+      say.ok(`reposted @${result.author}`);
+      out(result);
+    });
+
+  // ---------------------------------------------------------------- interact
+  program
+    .command('like <media...>')
+    .description('like one or more posts (pk, shortcode or url)')
+    .action(async (media) => {
+      const result = await withClient(({ ig, config }) => actions.like(ig, media, config.delays));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`liked ${result.length}`);
+    });
+
+  program
+    .command('unlike <media...>')
+    .description('remove like')
+    .action(async (media) => {
+      const result = await withClient(({ ig, config }) => actions.unlike(ig, media, config.delays));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`unliked ${result.length}`);
+    });
+
+  program
+    .command('save <media...>')
+    .description('save post(s) to your collection')
+    .action(async (media) => {
+      const result = await withClient(({ ig, config }) => actions.save(ig, media, config.delays));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`saved ${result.length}`);
+    });
+
+  program
+    .command('unsave <media...>')
+    .description('remove from saved')
+    .action(async (media) => {
+      const result = await withClient(({ ig, config }) => actions.unsave(ig, media, config.delays));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`unsaved ${result.length}`);
+    });
+
+  const comment = program.command('comment').description('write, list, reply to, delete comments');
+  comment
+    .command('write <media>')
+    .alias('add')
+    .description('comment on a post')
+    .requiredOption('-t, --text <text>', 'comment text')
+    .action(async (media, options) => {
+      const result = await withClient(({ ig }) => actions.comment(ig, { media, text: options.text }));
+      say.ok(`commented ${result.commentId || ''}`);
+      out(result);
+    });
+  comment
+    .command('list <media>')
+    .description('list comments')
+    .option('--limit <n>', 'max comments', '30')
+    .action(async (media, options) => {
+      const rows = await withClient(({ ig }) => actions.comments(ig, { media, limit: Number(options.limit) }));
+      actions.printComments(rows);
+      if (require('./util').isJson()) out(rows);
+    });
+  comment
+    .command('reply <media> <commentId>')
+    .description('reply to a comment')
+    .requiredOption('-t, --text <text>', 'reply text')
+    .action(async (media, commentId, options) => {
+      const result = await withClient(({ ig }) =>
+        actions.comment(ig, { media, text: options.text, replyTo: commentId }),
+      );
+      say.ok('reply posted');
+      out(result);
+    });
+  comment
+    .command('delete <media> <ids...>')
+    .description('delete comments by id')
+    .action(async (media, ids) => {
+      const result = await withClient(({ ig }) => actions.deleteComments(ig, { media, ids }));
+      say.ok(`deleted ${result.deleted} comment(s)`);
+      out(result);
+    });
+
+  program
+    .command('likers <media>')
+    .description('who liked a post')
+    .option('--limit <n>', 'max users', '50')
+    .action(async (media, options) => {
+      const users = await withClient(({ ig }) => actions.likers(ig, { media, limit: Number(options.limit) }));
+      printUsers(users);
+      if (require('./util').isJson()) out(users);
+    });
+
+  program
+    .command('info <media>')
+    .description('metadata for a post or reel')
+    .action(async (media) => {
+      const data = await withClient(({ ig }) => actions.mediaInfo(ig, media));
+      if (require('./util').isJson()) {
+        out(data);
+        return;
+      }
+      say.head(`${data.type} @${data.author} · ${data.likes} likes · ${data.comments} comments`);
+      say.dim(`${data.url} · ${data.takenAt}${data.audio ? ` · ${data.audio}` : ''}`);
+      out(data);
+    });
+
+  // ---------------------------------------------------------------- social
+  program
+    .command('follow <users...>')
+    .description('follow accounts')
+    .action(async (users) => {
+      const result = await withClient(({ ig, config }) => social.follow(ig, users, { delays: config.delays }));
+      table(result, [
+        { label: 'USER', value: (r) => `@${r.username}` },
+        { label: 'RESULT', value: (r) => (r.error ? r.error : r.requested ? 'requested' : r.dryRun ? 'dry run' : 'following') },
+      ]);
+      if (require('./util').isJson()) out(result);
+    });
+
+  program
+    .command('unfollow <users...>')
+    .description('unfollow accounts')
+    .action(async (users) => {
+      const result = await withClient(({ ig, config }) => social.unfollow(ig, users, { delays: config.delays }));
+      table(result, [
+        { label: 'USER', value: (r) => `@${r.username}` },
+        { label: 'RESULT', value: (r) => (r.error ? r.error : r.dryRun ? 'dry run' : 'unfollowed') },
+      ]);
+      if (require('./util').isJson()) out(result);
+    });
+
+  const bulk = program.command('bulk').description('mass follow / unfollow from a file or list');
+  for (const kind of ['follow', 'unfollow']) {
+    bulk
+      .command(`${kind} <file>`)
+      .description(`${kind} accounts listed in a file (one per line, # comments ok)`)
+      .option('--limit <n>', 'cap how many run this pass')
+      .action(async (file, options) => {
+        ensureFile(file);
+        const result = await withClient(({ ig, config }) =>
+          social.bulk(ig, {
+            file,
+            action: kind,
+            limit: Number(options.limit) || config.limits[kind === 'follow' ? 'bulkFollow' : 'bulkUnfollow'],
+            delays: config.delays,
+          }),
+        );
+        if (require('./util').isJson()) out(result);
+        say.ok(`${result.filter((r) => !r.error).length}/${result.length} ok`);
+      });
+  }
+
+  program
+    .command('followers')
+    .description('list followers (yours or someone else\'s)')
+    .option('--of <user>', 'another account')
+    .option('--limit <n>', 'max', '100')
+    .action(async (options) => {
+      const users = await withClient(({ ig }) =>
+        social.followers(ig, { of: options.of, limit: Number(options.limit) }),
+      );
+      printUsers(users);
+      if (require('./util').isJson()) out(users);
+    });
+
+  program
+    .command('following')
+    .description('list accounts you (or someone) follow')
+    .option('--of <user>', 'another account')
+    .option('--limit <n>', 'max', '100')
+    .action(async (options) => {
+      const users = await withClient(({ ig }) =>
+        social.following(ig, { of: options.of, limit: Number(options.limit) }),
+      );
+      printUsers(users);
+      if (require('./util').isJson()) out(users);
+    });
+
+  program
+    .command('fans')
+    .description('followers who you do not follow back')
+    .option('--limit <n>', 'scan depth', '300')
+    .action(async (options) => {
+      const diff = await withClient(({ ig }) => social.audienceDiff(ig, { limit: Number(options.limit) }));
+      say.head(`fans (${diff.counts.fans}) — follow you, you do not follow back`);
+      printUsers(diff.fans);
+      if (require('./util').isJson()) out(diff);
+    });
+
+  program
+    .command('ghosts')
+    .description('accounts you follow that do not follow back')
+    .option('--limit <n>', 'scan depth', '300')
+    .action(async (options) => {
+      const diff = await withClient(({ ig }) => social.audienceDiff(ig, { limit: Number(options.limit) }));
+      say.head(`ghosts (${diff.counts.ghosts}) — you follow them, they do not follow back`);
+      printUsers(diff.ghosts);
+      if (require('./util').isJson()) out(diff);
+    });
+
+  const people = program.command('people').description('find and inspect accounts');
+  people
+    .command('search <query>')
+    .description('search accounts')
+    .option('--limit <n>', 'max', '20')
+    .action(async (query, options) => {
+      const users = await withClient(({ ig }) => social.peopleSearch(ig, query, Number(options.limit)));
+      printUsers(users);
+      if (require('./util').isJson()) out(users);
+    });
+  people
+    .command('info <user>')
+    .description('profile details and relationship status')
+    .action(async (user) => {
+      const data = await withClient(({ ig }) => social.peopleInfo(ig, user));
+      if (require('./util').isJson()) {
+        out(data);
+        return;
+      }
+      say.head(`@${data.username}${data.verified ? ' ✓' : ''} — ${data.fullName || ''}`);
+      say.dim(
+        `${data.followers} followers · ${data.following} following · ${data.posts} posts · ${data.private ? 'private' : 'public'}`,
+      );
+      say.dim(
+        `follows you: ${data.followsMe ? 'yes' : 'no'} · you follow: ${data.followedByMe ? 'yes' : data.requestedByMe ? 'requested' : 'no'}`,
+      );
+      if (data.bio) say.dim(data.bio);
+      out(data);
+    });
+
+  program
+    .command('requests')
+    .description('pending follow requests on a private account')
+    .option('--approve', 'approve all pending requests')
+    .option('--deny', 'deny all pending requests')
+    .action(async (options) => {
+      const result = await withClient(async ({ ig }) => {
+        if (options.approve) return social.approveRequests(ig);
+        if (options.deny) return social.denyRequests(ig);
+        return social.pendingRequests(ig);
+      });
+      if (Array.isArray(result) && result[0]?.username) printUsers(result);
+      else {
+        table(result, [
+          { label: 'TARGET', value: (r) => r.target },
+          { label: 'RESULT', value: (r) => (r.approved ? 'approved' : r.denied ? 'denied' : 'ok') },
+        ]);
+      }
+      if (require('./util').isJson()) out(result);
+    });
+
+  program
+    .command('mute <users...>')
+    .description('mute posts and stories')
+    .option('--posts-only', 'mute feed posts only')
+    .option('--stories-only', 'mute stories only')
+    .action(async (users, options) => {
+      const result = await withClient(({ ig }) =>
+        social.mute(ig, users, { posts: !options.storiesOnly, stories: !options.postsOnly }),
+      );
+      out(result);
+      if (!require('./util').isJson()) say.ok(`muted ${result.length}`);
+    });
+
+  program
+    .command('unmute <users...>')
+    .description('unmute posts and stories')
+    .action(async (users) => {
+      const result = await withClient(({ ig }) => social.unmute(ig, users));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`unmuted ${result.length}`);
+    });
+
+  program
+    .command('saved')
+    .description('list your saved posts')
+    .option('--limit <n>', 'max', '20')
+    .action(async (options) => {
+      const items = await withClient(async ({ ig }) => {
+        const { collectFeed } = download;
+        const feedItems = await collectFeed(ig.feed.saved(), Number(options.limit));
+        return feedItems.map((entry) => feed.entrySummary(entry.media || entry));
+      });
+      feed.printEntries(items);
+      if (require('./util').isJson()) out(items);
+    });
+
+  // ---------------------------------------------------------------- dm
+  const dms = program.command('dm').description('direct messages');
+
+  dms
+    .command('send <target>')
+    .description('send a message, photo, video, post, reel or profile')
+    .option('-t, --text <text>', 'message text')
+    .option('-f, --file <file>', 'attach a photo or video')
+    .option('--post <media>', 'share a post')
+    .option('--reel <media>', 'share a reel')
+    .option('--profile <user>', 'share a profile')
+    .action(async (target, options) => {
+      const result = await withClient(async ({ ig, config }) => {
+        const output = [];
+        if (options.text) output.push(await dm.sendText(ig, target, options.text));
+        if (options.file) output.push(await dm.sendMedia(ig, target, options.file));
+        if (options.post) output.push(await dm.sendPost(ig, target, options.post));
+        if (options.reel) output.push(await dm.sendReel(ig, target, options.reel));
+        if (options.profile) output.push(await dm.sendProfile(ig, target, options.profile));
+        if (!output.length) throw new Error('nothing to send — use -t, -f, --post, --reel or --profile');
+        return output;
+      });
+      out(result);
+      if (!require('./util').isJson()) say.ok('sent');
+    });
+
+  dms
+    .command('inbox')
+    .description('recent threads')
+    .option('--limit <n>', 'max threads', '20')
+    .action(async (options) => {
+      const rows = await withClient(({ ig }) => dm.inbox(ig, { limit: Number(options.limit) }));
+      dm.printThreads(rows);
+      if (require('./util').isJson()) out(rows);
+    });
+
+  dms
+    .command('thread <target>')
+    .description('read one conversation')
+    .option('--limit <n>', 'max messages', '20')
+    .action(async (target, options) => {
+      const result = await withClient(({ ig }) => dm.threadMessages(ig, target, { limit: Number(options.limit) }));
+      say.dim(`thread ${result.threadId}`);
+      dm.printMessages(result.messages);
+      if (require('./util').isJson()) out(result);
+    });
+
+  dms
+    .command('search <text>')
+    .description('find messages across threads')
+    .option('--limit <n>', 'max hits', '20')
+    .action(async (text, options) => {
+      const hits = await withClient(({ ig }) => dm.searchMessages(ig, { text, limit: Number(options.limit) }));
+      table(hits, [
+        { label: 'THREAD', value: (h) => h.threadId },
+        { label: 'WITH', value: (h) => h.users },
+        { label: 'WHEN', value: (h) => h.when },
+        { label: 'TEXT', value: (h) => h.text.slice(0, 70) },
+      ]);
+      if (require('./util').isJson()) out(hits);
+    });
+
+  dms
+    .command('reply <target>')
+    .description('reply in a thread')
+    .requiredOption('-t, --text <text>', 'text')
+    .action(async (target, options) => {
+      const result = await withClient(({ ig }) => dm.sendText(ig, target, options.text));
+      say.ok('replied');
+      out(result);
+    });
+
+  dms
+    .command('seen <target>')
+    .description('mark a thread seen')
+    .option('--item <id>', 'specific item id')
+    .action(async (target, options) => {
+      const result = await withClient(({ ig }) => dm.markSeen(ig, target, options.item));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`seen ${result.threadId}`);
+    });
+
+  dms
+    .command('react <target> <itemId>')
+    .description('react to a message')
+    .option('-e, --emoji <emoji>', 'reaction', '❤️')
+    .action(async (target, itemId, options) => {
+      const result = await withClient(({ ig }) => dm.react(ig, { target, itemId, emoji: options.emoji }));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`reacted ${options.emoji}`);
+    });
+
+  dms
+    .command('unsend <target> <itemId>')
+    .description('delete a message you sent')
+    .action(async (target, itemId) => {
+      const result = await withClient(({ ig }) => dm.unsend(ig, target, itemId));
+      out(result);
+      if (!require('./util').isJson()) say.ok('message deleted');
+    });
+
+  dms
+    .command('mute <target>')
+    .description('mute a conversation')
+    .action(async (target) => {
+      out(await withClient(({ ig }) => dm.muteThread(ig, target)));
+    });
+
+  dms
+    .command('unmute <target>')
+    .description('unmute a conversation')
+    .action(async (target) => {
+      out(await withClient(({ ig }) => dm.unmuteThread(ig, target)));
+    });
+
+  dms
+    .command('group <users...>')
+    .description('create a group thread')
+    .option('--title <title>', 'group name')
+    .action(async (users, options) => {
+      const result = await withClient(({ ig }) => dm.createGroup(ig, users, { title: options.title }));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`group created${result.threadId ? ` ${result.threadId}` : ''}`);
+    });
+
+  dms
+    .command('pending')
+    .description('message requests waiting for approval')
+    .option('--limit <n>', 'max', '20')
+    .action(async (options) => {
+      const rows = await withClient(({ ig }) => dm.pendingInbox(ig, { limit: Number(options.limit) }));
+      dm.printThreads(rows.map((row) => ({ ...row, unread: true, when: '', lastSender: null })));
+      if (require('./util').isJson()) out(rows);
+    });
+
+  dms
+    .command('approve <targets...>')
+    .description('approve message requests')
+    .action(async (targets) => {
+      const result = await withClient(({ ig }) => dm.approveThreads(ig, targets));
+      out(result);
+      if (!require('./util').isJson()) say.ok(`approved ${result.approved.length} thread(s)`);
+    });
+
+  // ---------------------------------------------------------------- feed
+  program
+    .command('feed')
+    .description('your timeline')
+    .option('--limit <n>', 'max posts', '10')
+    .option('--like', 'like every post shown')
+    .action(async (options) => {
+      const rows = await withClient(async ({ ig, config }) => {
+        const items = await feed.timeline(ig, { limit: Number(options.limit) });
+        if (options.like) {
+          for (const item of items) {
+            await actions.like(ig, [item.pk], config.delays);
+            say.ok(`liked ${item.code}`);
+          }
+        }
+        return items;
+      });
+      feed.printEntries(rows);
+      if (require('./util').isJson()) out(rows);
+    });
+
+  program
+    .command('explore')
+    .description('explore page')
+    .option('--limit <n>', 'max posts', '10')
+    .action(async (options) => {
+      const rows = await withClient(({ ig }) => feed.explore(ig, { limit: Number(options.limit) }));
+      feed.printEntries(rows);
+      if (require('./util').isJson()) out(rows);
+    });
+
+  program
+    .command('tag <tag>')
+    .description('posts for a hashtag')
+    .option('--limit <n>', 'max posts', '10')
+    .option('--recent', 'recent tab instead of top')
+    .action(async (tag, options) => {
+      const rows = await withClient(({ ig }) =>
+        feed.hashtag(ig, tag, { limit: Number(options.limit), tab: options.recent ? 'recent' : null }),
+      );
+      feed.printEntries(rows);
+      if (require('./util').isJson()) out(rows);
+    });
+
+  program
+    .command('posts <user>')
+    .description('recent posts from an account')
+    .option('--limit <n>', 'max posts', '10')
+    .action(async (user, options) => {
+      const rows = await withClient(({ ig }) => feed.userPosts(ig, user, { limit: Number(options.limit) }));
+      feed.printEntries(rows);
+      if (require('./util').isJson()) out(rows);
+    });
+
+  const reels = program.command('reels').description('reels tray and watch automation');
+  reels
+    .command('tray', { isDefault: true })
+    .description('accounts with unseen reels/stories')
+    .option('--limit <n>', 'max', '30')
+    .action(async (options) => {
+      const rows = await withClient(({ ig }) => feed.reelsTray(ig, { limit: Number(options.limit) }));
+      table(rows, [
+        { label: 'USERNAME', value: (r) => `@${r.username}` },
+        { label: 'ITEMS', value: (r) => r.mediaCount },
+        { label: 'LATEST', value: (r) => (r.latestAt ? formatDate(r.latestAt * 1000) : '—') },
+      ]);
+      if (require('./util').isJson()) out(rows);
+    });
+  reels
+    .command('watch')
+    .description('watch reels with human dwell time, mark them seen')
+    .option('--count <n>', 'how many reels', '10')
+    .option('--like-chance <n>', 'probability of liking each reel (0-1)', '0')
+    .option('--user <users>', 'only these accounts, comma separated')
+    .option('--dwell <range>', 'dwell ms range like 2000-8000', '3000-7000')
+    .action(async (options) => {
+      const [minDwell, maxDwell] = String(options.dwell).split('-').map(Number);
+      const watched = await withClient(({ ig }) =>
+        feed.watchReels(ig, {
+          count: Number(options.count),
+          likeChance: Number(options.likeChance),
+          dwell: [minDwell || 3000, maxDwell || 7000],
+          users: parseList(options.user),
+        }),
+      );
+      out(watched);
+    });
+
+  const stories = program.command('stories').description('read and view stories');
+  stories
+    .command('list <user>')
+    .description('active stories from an account')
+    .option('--limit <n>', 'max', '20')
+    .action(async (user, options) => {
+      const rows = await withClient(({ ig }) => feed.storiesList(ig, user, { limit: Number(options.limit) }));
+      table(rows, [
+        { label: 'PK', value: (r) => r.pk },
+        { label: 'TYPE', value: (r) => r.type },
+        { label: 'POSTED', value: (r) => r.when },
+        { label: 'EXPIRES', value: (r) => r.expiresAt },
+      ]);
+      if (require('./util').isJson()) out(rows);
+    });
+  stories
+    .command('view [users...]')
+    .description('mark stories seen (all tray accounts when no user given)')
+    .option('--limit <n>', 'max accounts', '20')
+    .option('--all', 'every account in the tray')
+    .action(async (users, options) => {
+      const result = await withClient(({ ig }) =>
+        feed.viewStories(ig, { usernames: options.all ? [] : users, limit: Number(options.limit) }),
+      );
+      out(result);
+      if (!require('./util').isJson()) say.ok(`viewed ${result.reduce((sum, r) => sum + (r.viewed || 0), 0)} item(s)`);
+    });
+
+  // ---------------------------------------------------------------- download
+  const dl = program.command('download').description('save posts, reels, stories and whole accounts');
+  dl
+    .command('post <media...>', { isDefault: true })
+    .description('download one or more posts/reels')
+    .option('-o, --dir <dir>', 'target directory')
+    .action(async (media, options) => {
+      const files = [];
+      for (const input of media) {
+        const result = await withClient(({ ig }) => download.downloadPost(ig, input, { dir: options.dir }));
+        files.push(...result.files);
+      }
+      out(files);
+    });
+  dl
+    .command('user <user>')
+    .description('download recent posts from an account')
+    .option('--limit <n>', 'max posts', '12')
+    .option('-o, --dir <dir>', 'target directory')
+    .action(async (user, options) => {
+      const files = await withClient(({ ig }) =>
+        download.downloadUser(ig, user, { limit: Number(options.limit), dir: options.dir }),
+      );
+      out(files);
+    });
+  dl
+    .command('saved')
+    .description('download your saved posts')
+    .option('--limit <n>', 'max posts', '12')
+    .option('-o, --dir <dir>', 'target directory')
+    .action(async (options) => {
+      const files = await withClient(({ ig }) =>
+        download.downloadSaved(ig, { limit: Number(options.limit), dir: options.dir }),
+      );
+      out(files);
+    });
+  dl
+    .command('url <url>')
+    .description('download a direct media url')
+    .option('-o, --dir <dir>', 'target directory')
+    .action(async (url, options) => {
+      const result = await withClient(async () => download.downloadUrl(url, { dir: options.dir }));
+      out(result.files);
+    });
+
+  // ---------------------------------------------------------------- schedule
+  const sched = program.command('schedule').description('queue posts for later');
+  const kinds = ['photo', 'video', 'reel', 'album', 'story'];
+  for (const kind of kinds) {
+    sched
+      .command(`${kind} <files...>`)
+      .description(`schedule a ${kind}`)
+      .option('-c, --caption <text>', 'caption', '')
+      .option('-a, --audio <query>', 'reel music search')
+      .option('--cover <file>', 'cover image')
+      .option('--at <datetime>', 'when, "2026-12-12 18:30" or ISO')
+      .option('--repeat <interval>', 'repeat every 30m/6h/1d')
+      .option('--close-friends', 'story to close friends')
+      .action(async (files, options) => {
+        const job = schedule.addJob({
+          kind,
+          files,
+          caption: options.caption,
+          audio: options.audio,
+          cover: options.cover,
+          at: options.at,
+          repeat: options.repeat,
+          closeFriends: options.closeFriends,
+        });
+        say.ok(`queued ${job.kind} ${job.id} for ${formatDate(job.at)}`);
+        out(job);
+      });
+  }
+  sched
+    .command('list')
+    .description('pending jobs')
+    .option('--all', 'include finished and failed')
+    .action((options) => {
+      const jobs = schedule.listJobs({ all: options.all });
+      table(jobs, [
+        { label: 'ID', value: (j) => j.id },
+        { label: 'KIND', value: (j) => j.kind },
+        { label: 'AT', value: (j) => formatDate(j.at) },
+        { label: 'REPEAT', value: (j) => (j.repeat ? `${j.repeat / 60000}m` : '—') },
+        { label: 'STATUS', value: (j) => j.status },
+        { label: 'FILES', value: (j) => path.basename(j.files[0] || '') },
+      ]);
+      if (require('./util').isJson()) out(jobs);
+    });
+  sched
+    .command('remove <id>')
+    .description('drop a queued job')
+    .action((id) => {
+      const result = schedule.removeJob(id);
+      say.ok(`removed ${result.removed} job(s)`);
+      out(result);
+    });
+  sched
+    .command('run')
+    .description('daemon: publish due jobs, repeat until ctrl-c')
+    .option('--poll <seconds>', 'check interval', '30')
+    .action(async (options) => {
+      await withClient(({ ig }) => schedule.runLoop(ig, { poll: Number(options.poll) }));
+    });
+
+  // ---------------------------------------------------------------- automation
+  const autom = program.command('auto').description('automations for creators');
+
+  autom
+    .command('reply')
+    .description('answer inbound DMs matching keywords')
+    .option('-k, --keyword <words>', 'comma separated keywords (default: all messages)')
+    .option('-r, --reply <text>', 'reply template, repeatable', (value, previous) => [...previous, value], [])
+    .option('--max <n>', 'max replies this run', '10')
+    .option('--threads <n>', 'threads to scan', '15')
+    .action(async (options) => {
+      const result = await withClient(({ ig, config }) =>
+        auto.autoReply(ig, {
+          keywords: parseList(options.keyword),
+          replies: options.reply,
+          max: Number(options.max),
+          scanThreads: Number(options.threads),
+          delays: config.delays,
+        }),
+      );
+      table(result, [
+        { label: 'THREAD', value: (r) => r.threadId },
+        { label: 'TRIGGER', value: (r) => (r.trigger || '').slice(0, 40) },
+        { label: 'REPLY', value: (r) => (r.reply || '').slice(0, 40) },
+      ]);
+      if (require('./util').isJson()) out(result);
+    });
+
+  autom
+    .command('dm <file>')
+    .description('bulk DM accounts listed in a file')
+    .requiredOption('-t, --text <text>', 'message')
+    .option('--limit <n>', 'max recipients', '20')
+    .action(async (file, options) => {
+      ensureFile(file);
+      const result = await withClient(({ ig, config }) =>
+        auto.autoDm(ig, {
+          file,
+          message: options.text,
+          limit: Number(options.limit),
+          delays: config.delays,
+        }),
+      );
+      out(result);
+      if (!require('./util').isJson()) say.ok(`${result.filter((r) => r.sent).length}/${result.length} sent`);
+    });
+
+  autom
+    .command('welcome')
+    .description('DM new followers since the last run')
+    .requiredOption('-t, --text <text>', 'message')
+    .option('--max <n>', 'max this run', '20')
+    .action(async (options) => {
+      const result = await withClient(({ ig, config }) =>
+        auto.autoWelcome(ig, {
+          message: options.text,
+          max: Number(options.max),
+          delays: config.delays,
+        }),
+      );
+      out(result);
+      if (!require('./util').isJson()) say.ok(`${result.sent.length} welcomed`);
+    });
+
+  autom
+    .command('unfollow')
+    .description('unfollow accounts this CLI followed more than N days ago')
+    .option('-d, --days <n>', 'age in days', '3')
+    .option('--limit <n>', 'max this run', '30')
+    .action(async (options) => {
+      const result = await withClient(({ ig, config }) =>
+        auto.autoUnfollow(ig, {
+          days: Number(options.days),
+          limit: Number(options.limit),
+          delays: config.delays,
+        }),
+      );
+      out(result);
+      if (!require('./util').isJson()) say.ok(`${result.unfollowed.filter((r) => r.unfollowed).length} unfollowed`);
+    });
+
+  autom
+    .command('engage <tag>')
+    .description('like (optionally comment) recent posts on a hashtag')
+    .option('--count <n>', 'posts to touch', '10')
+    .option('-c, --comment <text>', 'comment template')
+    .option('--no-like', 'skip likes')
+    .action(async (tag, options) => {
+      const result = await withClient(({ ig, config }) =>
+        feed.engageHashtag(ig, {
+          tag,
+          count: Number(options.count),
+          like: options.like,
+          comment: options.comment,
+          delays: config.delays,
+        }),
+      );
+      out(result);
+      if (!require('./util').isJson()) say.ok(`engaged ${result.filter((r) => !r.error).length}/${result.length}`);
+    });
+
+  autom
+    .command('run')
+    .description('daemon: auto reply + welcome followers forever')
+    .option('--interval <seconds>', 'tick interval', '90')
+    .action(async (options) => {
+      await withClient(({ ig, config }) => auto.autoRun(ig, config, { interval: Number(options.interval) }));
+    });
+
+  autom
+    .command('state')
+    .description('what the automations remember')
+    .action(() => {
+      const state = auto.loadState();
+      out({
+        ...state,
+        replied: state.replied?.length || 0,
+        welcomed: state.welcomed?.length || 0,
+        followers: state.followers?.length || 0,
+      });
+    });
+
+  // ---------------------------------------------------------------- report
+  program
+    .command('insights')
+    .description('account and post performance')
+    .option('--limit <n>', 'posts to analyse', '12')
+    .action(async (options) => {
+      const data = await withClient(({ ig }) => report.accountInsights(ig, { limit: Number(options.limit) }));
+      if (require('./util').isJson()) out(data);
+      else report.printInsights(data);
+    });
+
+  program
+    .command('top')
+    .description('your best posts in the window')
+    .option('--limit <n>', 'posts to scan', '20')
+    .option('--by <field>', 'likes | comments | plays', 'likes')
+    .action(async (options) => {
+      const rows = await withClient(({ ig }) =>
+        report.topPosts(ig, { limit: Number(options.limit), by: options.by }),
+      );
+      table(rows, [
+        { label: 'CODE', value: (r) => r.code },
+        { label: 'TYPE', value: (r) => r.type },
+        { label: 'LIKES', value: (r) => r.likes },
+        { label: 'COMMENTS', value: (r) => r.comments },
+        { label: 'PLAYS', value: (r) => r.plays ?? '—' },
+        { label: 'WHEN', value: (r) => r.when },
+      ]);
+      if (require('./util').isJson()) out(rows);
+    });
+
+  for (const command of program.commands) addGlobals(command);
+  return program;
+}
+
+module.exports = { buildProgram };

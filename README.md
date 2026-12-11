@@ -1,0 +1,361 @@
+# insta — Instagram from the terminal
+
+One account, every action, no app. Uploads, reels with music, stories, carousels, DMs,
+comments, bulk follow/unfollow, downloads, a post scheduler, and creator automations —
+all scriptable, all from a shell.
+
+Built on the private mobile API via [`instagram-private-api`](https://github.com/dilame/instagram-private-api).
+Pure JavaScript, no native build step, runs on Node 18+ and installs on Android/Termux
+with `npm install`.
+
+```
+insta post reel launch.mp4 -c "new drop" --audio "phonk"
+insta dm inbox
+insta bulk follow prospects.txt --limit 30
+insta schedule story teaser.jpg --at "2026-12-12 18:30"
+insta auto reply -k "price,link" -r "sent you a DM"
+insta download user someone --limit 50 -o ./archive
+insta insights
+```
+
+## Contents
+
+- [Install](#install)
+- [Login](#login)
+- [Command reference](#command-reference)
+- [Publishing](#publishing)
+- [Feed, reels, stories](#feed-reels-stories)
+- [Engagement](#engagement)
+- [Direct messages](#direct-messages)
+- [Follow / unfollow](#follow--unfollow)
+- [Downloads](#downloads)
+- [Scheduling](#scheduling)
+- [Automation](#automation)
+- [Reporting](#reporting)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Tests](#tests)
+- [Guides](docs/GUIDES.md)
+- [Limits and honest notes](#limits-and-honest-notes)
+- [License](#license)
+
+## Install
+
+### Anywhere (Linux, macOS, Windows, Termux)
+
+```bash
+git clone https://github.com/Kae1en/instagram-cli.git
+cd instagram-cli
+npm install
+npm link          # puts `insta` on PATH
+```
+
+Without `npm link`, run `node ./bin/insta.js <command>` from the repo.
+
+### Termux (Android)
+
+```bash
+pkg install nodejs-lts git ffmpeg
+git clone https://github.com/Kae1en/instagram-cli.git
+cd instagram-cli
+npm install
+npm link
+```
+
+`ffmpeg` is required for video conversion and cover frames. Photos and videos that are
+already JPEG/MP4 pass through untouched.
+
+### Requirements
+
+| piece | why |
+|---|---|
+| Node 18+ | global `fetch`, ESM interop |
+| ffmpeg + ffprobe | transcode, cover frame, photo conversion, duration checks |
+| ~/.config/instagram-cli | session, config, queue, logs (created on first run) |
+
+## Login
+
+```bash
+insta login -u yourname            # password prompt, 2FA handled
+insta login -u yourname -p ...     # or pass it, or set $INSTA_PASSWORD
+insta verify -u yourname           # only if Instagram threw a checkpoint
+insta whoami
+insta status
+```
+
+The session is stored at `~/.config/instagram-cli/session.json` with mode `0600` and
+includes the device fingerprint, so later runs look like the same phone.
+
+| command | does |
+|---|---|
+| `insta login -u <user> [-p <pass>]` | log in, handle 2FA, save session |
+| `insta verify -u <user> [-c <code>]` | finish a checkpoint challenge |
+| `insta logout` | server logout + delete the local session |
+| `insta whoami` | session file and age |
+| `insta me` | profile as Instagram reports it |
+| `insta status` | followers, unread DMs, requests, active stories |
+
+## Command reference
+
+Every command supports `--json` (machine output) and `--dry-run` (change nothing).
+Both flags work before or after the subcommand.
+
+```
+insta login | verify | logout | whoami | me | status
+insta config show | set <key=value> | reset | path
+
+insta post photo|video|reel|album|story|delete|edit|repost
+insta like | unlike | save | unsave
+insta comment write|list|reply|delete
+insta likers <media> | insta info <media> | insta saved
+
+insta follow | unfollow | bulk follow|unfollow | followers | following
+insta fans | ghosts | people search|info | requests | mute | unmute
+
+insta dm send|inbox|thread|search|reply|seen|react|unsend|mute|unmute|group|pending|approve
+
+insta feed | explore | tag <hashtag> | posts <user>
+insta reels [tray] | reels watch
+insta stories list <user> | stories view [users...]
+
+insta download <media...> | download user <user> | download saved | download url <url>
+insta schedule photo|video|reel|album|story | list | remove | run
+insta auto reply|dm|welcome|unfollow|engage|run|state
+insta insights | top
+```
+
+`<media>` accepts a numeric pk, a shortcode, or any `instagram.com/p|reel|tv/...` URL.
+
+## Publishing
+
+```bash
+insta post photo shot.jpg -c "caption" -u alice,bob
+insta post video clip.mp4 -c "caption" --cover frame.jpg
+insta post reel clip.mp4 -c "caption" --audio "track name" [--mute-audio]
+insta post album a.jpg b.jpg c.mp4 -c "carousel"
+insta post story story.jpg [--close-friends] [--to alice,bob]
+insta post edit <media> -c "rewritten caption"
+insta post delete <media>
+insta post repost <media> [-c "caption"] [--no-credit] [--as-reel]
+```
+
+Enforced before upload: photo ≤ 8MB, feed video ≤ 60s, reel ≤ 180s, video ≤ 1GB,
+album 2–10 items. Non-JPEG images and non-MP4 videos are converted with ffmpeg. A
+missing cover is extracted at the 1s mark.
+
+**Music.** `--audio "query"` searches Instagram's music catalog and attaches the first
+match to the reel's configure call (`music_params`). If nothing matches, the reel posts
+without music and prints the track it was looking for — never a silent drop.
+
+**Location.** `-l "place"` resolves through Instagram's location search, falling back to
+posting without a tag (with a warning) when nothing matches.
+
+**Tags.** `-u alice,bob` resolves usernames to ids and spreads them across the frame.
+
+## Feed, reels, stories
+
+```bash
+insta feed --limit 15 [--like]
+insta explore --limit 10
+insta tag streetphotography [--recent]
+insta posts someuser --limit 10
+insta reels                              # tray: accounts with unseen reels
+insta reels watch --count 20 --like-chance 0.1 --dwell 3000-9000 [--user a,b]
+insta stories list someuser
+insta stories view [--all] [users...]
+insta info <media>
+```
+
+`reels watch` dwells a random 3–9s per reel, marks each seen, and likes at the given
+probability. That is what a view is from the API's side.
+
+## Engagement
+
+```bash
+insta like <media...> | insta unlike <media...>
+insta save <media...> | insta unsave <media...>
+insta comment write <media> -t "text"
+insta comment list <media> --limit 50
+insta comment reply <media> <commentId> -t "text"
+insta comment delete <media> <commentIds...>
+insta likers <media> --limit 50
+insta saved --limit 20
+```
+
+## Direct messages
+
+```bash
+insta dm inbox --limit 20
+insta dm thread alice --limit 30
+insta dm send alice -t "hey"
+insta dm send alice -f photo.jpg
+insta dm send alice --post <media> --reel <media> --profile someuser
+insta dm reply alice -t "on it"
+insta dm search "invoice"                # across all threads
+insta dm seen alice [--item <id>]
+insta dm react alice <itemId> -e 🔥
+insta dm unsend alice <itemId>
+insta dm mute alice | insta dm unmute alice
+insta dm group alice bob carol --title "project"
+insta dm pending | insta dm approve <threadId...>
+```
+
+Targets are a username, a user pk, or a thread id. Text, photo, video, post share, reel
+share and profile share work in a single send call.
+
+## Follow / unfollow
+
+```bash
+insta follow alice bob
+insta unfollow carol
+insta bulk follow targets.txt --limit 50
+insta bulk unfollow lost.txt --limit 50
+insta followers --limit 200 [--of someone]
+insta following --limit 200 [--of someone]
+insta fans                        # follow you, you don't follow back
+insta ghosts                      # you follow, they don't follow back
+insta people search "street photographer"
+insta people info someuser
+insta requests [--approve] [--deny]
+insta mute someuser [--posts-only|--stories-only]
+insta unmute someuser
+```
+
+Bulk files: one username per line, `#` comments and blanks ignored. Every follow is
+stamped in `follow-log.json`, which `auto unfollow` uses — it never guesses.
+
+## Downloads
+
+```bash
+insta download <media...> -o ./media
+insta download user someuser --limit 30 -o ./archive
+insta download saved --limit 20
+insta download url "https://.../file.mp4"
+```
+
+Each post saves its media plus a `.txt` with author, url, counts, timestamp and caption.
+Carousels download every slide.
+
+## Scheduling
+
+```bash
+insta schedule reel intro.mp4 -c "launch day" --at "2026-12-12 18:30"
+insta schedule video promo.mp4 -c "offer" --at "2026-12-13 09:00" --repeat 1d
+insta schedule photo teaser.jpg -c "soon" --at "2026-12-12 20:00"
+insta schedule story teaser.jpg --close-friends --at "2026-12-12 21:00"
+insta schedule list [--all]
+insta schedule remove <id>
+insta schedule run --poll 30
+```
+
+`--repeat` takes `30m`, `6h`, `1d`. Failed jobs retry twice then stop. Daemon under
+`nohup` or `tmux`:
+
+```bash
+nohup insta schedule run --poll 30 >~/.config/instagram-cli/scheduler.log 2>&1 &
+```
+
+## Automation
+
+```bash
+insta auto reply -k "price,link" -r "sent you a DM" -r "check requests" --max 10
+insta auto dm leads.txt -t "saw your reel — open to a collab?" --limit 20
+insta auto welcome -t "thanks for following" --max 15
+insta auto unfollow --days 3 --limit 30
+insta auto engage streetphotography --count 15 -c "clean shot" --no-like
+insta auto run --interval 90
+insta auto state
+```
+
+`auto reply` answers each incoming message once and remembers item ids in
+`auto-state.json`. `auto welcome` diffs the follower list against the last snapshot.
+`auto unfollow` only touches accounts this CLI followed, older than `--days`.
+
+## Reporting
+
+```bash
+insta insights --limit 12
+insta top --by plays
+insta --json insights --limit 30 | jq '.totals, .bestPost'
+```
+
+## Configuration
+
+Config is JSON at `~/.config/instagram-cli/config.json`, merged over defaults:
+
+```json
+{
+  "delays": { "min": 1500, "max": 4500, "jitter": 0.35 },
+  "limits": { "bulkFollow": 100, "bulkUnfollow": 100, "bulkDm": 50, "feedScan": 30 },
+  "location": { "lat": 0, "lng": 0 },
+  "proxy": "",
+  "locale": "en_US"
+}
+```
+
+```bash
+insta config show
+insta config set delays.min=3000
+insta config set delays.max=9000
+insta config set limits.bulkFollow=40
+insta config reset
+```
+
+Environment: `INSTA_CONFIG_DIR` moves the whole state directory, `INSTA_PASSWORD`
+skips the login prompt, `NO_COLOR` disables ANSI, `DEBUG=1` prints stack traces.
+
+## How it works
+
+```
+bin/insta.js      entry point, global flags
+src/cli.js        command tree (39 commands, 13 groups)
+src/client.js     login, 2FA, checkpoint, session, error mapping
+src/publish.js    photo/video/reel/album/story, ffmpeg, music attach
+src/actions.js    like, save, comment, delete, edit, repost
+src/social.js     follow/unfollow/bulk, follower diffs, requests
+src/dm.js         inbox, threads, send, search, reactions
+src/feed.js       timeline, explore, hashtags, reels watch, stories
+src/download.js   media asset downloads
+src/schedule.js   queue, retries, daemon
+src/auto.js       reply, welcome, bulk DM, unfollow, autopilot
+src/report.js     status, insights, top posts
+src/config.js     paths, config, session files
+src/util.js       pacing, id decoding, tables, colours
+```
+
+Every write goes through a randomised delay window from `config.delays`. Bulk commands
+add their own cap. Errors from the library are mapped to actionable messages: 429 asks
+you to widen the delays, a dead session asks you to log in, a challenge asks you to
+verify. `--json` prints one JSON document per invocation; `--dry-run` resolves targets
+and prints the plan without touching the account.
+
+## Tests
+
+```bash
+npm test
+```
+
+Offline suite: shortcode↔pk decoding, ffmpeg mp4/cover/duration path, reel publish
+injection (`product_type=reels`, `music_params`), story audience handling, pacing,
+dry-run guards, config nesting. No account needed. CI runs the same suite on Node 20/22.
+
+## Limits and honest notes
+
+- Private mobile API, not the Graph API. Instagram changes shapes; the library tracks
+  it, and anything built on top is best-effort by nature.
+- Music attach uses the reel configure call. If a specific track is rejected, the reel
+  posts without music and says so.
+- Poll/story-question results, live, ads and shopping are not exposed by the library and
+  are not in this CLI.
+- Bulk actions are the fastest way to get an account limited. Keep runs small, keep the
+  delay window wide, one account per session file.
+- Nothing here is endorsed by Instagram. You are responsible for the account you point
+  it at.
+
+See [docs/GUIDES.md](docs/GUIDES.md) for workflows: creator posting routine, repost
+pipeline, DM funnel, scheduler on a phone, bulk follow hygiene, growth loop, archiving,
+reporting and a troubleshooting table.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

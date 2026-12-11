@@ -1,0 +1,221 @@
+'use strict';
+
+const readline = require('readline/promises');
+const { stdin, stdout } = require('process');
+const {
+  IgApiClient,
+  IgLoginTwoFactorRequiredError,
+  IgCheckpointError,
+  IgLoginBadPasswordError,
+  IgLoginInvalidUserError,
+  IgResponseError,
+} = require('instagram-private-api');
+
+const { loadConfig, loadSession, saveSession, clearSession, PATHS } = require('./config');
+const { say, paint, out, pace } = require('./util');
+
+async function ask(question) {
+  const rl = readline.createInterface({ input: stdin, output: stdout });
+  try {
+    return (await rl.question(question)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+async function askSecret(question) {
+  const rl = readline.createInterface({ input: stdin, output: stdout, terminal: true });
+  const original = rl._writeToOutput?.bind(rl);
+  rl._writeToOutput = (chunk) => {
+    if (chunk.includes(question)) original(chunk);
+    else original('*');
+  };
+  try {
+    const answer = await rl.question(question);
+    stdout.write('\n');
+    return answer;
+  } finally {
+    rl.close();
+  }
+}
+
+function buildClient(config = loadConfig()) {
+  const ig = new IgApiClient();
+  if (config.proxy) ig.state.proxyUrl = config.proxy;
+  if (config.locale) ig.state.language = config.locale;
+  return ig;
+}
+
+function restoreSession(ig) {
+  const session = loadSession();
+  if (!session?.state) return null;
+  ig.state.deserialize(session.state);
+  return session;
+}
+
+function persistSession(ig, username) {
+  const state = ig.state.serialize();
+  delete state.constants;
+  saveSession({
+    username: username || loadSession()?.username || null,
+    savedAt: new Date().toISOString(),
+    state,
+  });
+}
+
+async function login({ username, password, config = loadConfig() }) {
+  if (!username) throw new Error('username required: insta login -u <username>');
+  const ig = buildClient(config);
+  ig.state.generateDevice(username);
+
+  let pass = password || process.env.INSTA_PASSWORD;
+  if (!pass) pass = await askSecret(`password for ${username}: `);
+  if (!pass) throw new Error('password required');
+
+  await ig.simulate.preLoginFlow().catch(() => {});
+  let result;
+  try {
+    result = await ig.account.login(username, pass);
+  } catch (err) {
+    if (err instanceof IgLoginTwoFactorRequiredError) {
+      const info = err.response.body.two_factor_info || {};
+      const identifier = info.two_factor_identifier || info.two_factor_identifier;
+      if (!identifier) throw new Error('2FA required but identifier missing');
+      const choices = info.two_factor_delivery_methods?.map((m) => `${m.contact_point}=${m.type}`).join(', ');
+      if (choices) say.dim(`2FA delivery: ${choices}`);
+      const code = await ask('2FA code: ');
+      result = await ig.account.twoFactorLogin({
+        username,
+        verificationCode: code,
+        twoFactorIdentifier: identifier,
+        verificationMethod: '1',
+        trustThisDevice: '1',
+      });
+    } else if (err instanceof IgCheckpointError) {
+      persistSession(ig, username);
+      throw new Error(
+        'checkpoint required. Approve the login in the Instagram app or browser, then run: insta verify -u ' +
+          username,
+      );
+    } else if (err instanceof IgLoginBadPasswordError) {
+      throw new Error('bad password');
+    } else if (err instanceof IgLoginInvalidUserError) {
+      throw new Error('user does not exist');
+    } else {
+      throw err;
+    }
+  }
+
+  process.nextTick(() => ig.simulate.postLoginFlow().catch(() => {}));
+  persistSession(ig, result.username || username);
+  await ig.account.currentUser().catch(() => null);
+  return { ig, user: result };
+}
+
+// Completes a checkpoint by sending the code Instagram mailed/texted.
+async function verifyCheckpoint({ username, code, config = loadConfig() }) {
+  const session = loadSession();
+  if (!session?.state) throw new Error('no pending login — run insta login first');
+  const name = username || session.username;
+  if (!name) throw new Error('username required: insta verify -u <username>');
+  const ig = buildClient(config);
+  ig.state.generateDevice(name);
+  ig.state.deserialize(session.state);
+  await ig.challenge.auto(true).catch(() => {});
+  if (code) {
+    const state = await ig.challenge.sendSecurityCode(code);
+    if (state?.logged_in_user) {
+      persistSession(ig, name);
+      return { ok: true, user: state.logged_in_user.username };
+    }
+    throw new Error(`checkpoint still open: ${state?.message || state?.challenge?.challenge_type || 'unknown'}`);
+  }
+  const state = await ig.challenge.state();
+  return { ok: false, state };
+}
+
+function getClient({ config = loadConfig(), requireSession = true } = {}) {
+  const session = loadSession();
+  if (!session?.state) {
+    if (!requireSession) return buildClient(config);
+    throw new Error('not logged in — run: insta login -u <username>');
+  }
+  const ig = buildClient(config);
+  ig.state.deserialize(session.state);
+  return ig;
+}
+
+function sessionInfo() {
+  const session = loadSession();
+  if (!session) return null;
+  return { username: session.username, savedAt: session.savedAt, file: PATHS.session };
+}
+
+async function logout() {
+  const session = loadSession();
+  if (session) {
+    try {
+      const ig = getClient();
+      await ig.account.logout();
+    } catch {
+      /* session may already be dead */
+    }
+  }
+  clearSession();
+  return true;
+}
+
+// Normalizes library errors into messages a terminal user can act on.
+function explainError(err) {
+  if (err instanceof IgResponseError) {
+    const status = err.response?.statusCode;
+    const body = err.response?.body || {};
+    const message = body.message || body.error_type || err.message;
+    if (status === 429 || body.message === 'Please wait a few minutes before you try again.') {
+      return new Error(`rate limited by instagram (${message}) — slow down, drop delays.min/max in config`);
+    }
+    if (status === 400 && /login_required/i.test(message)) {
+      return new Error('session expired — run: insta login -u <username>');
+    }
+    if (status === 403 && /challenge/i.test(message)) {
+      return new Error('challenge required — log in through the app, then: insta login');
+    }
+    return new Error(`instagram ${status}: ${message}`);
+  }
+  return err;
+}
+
+// Every command runs through here: config, client, uniform error surface.
+async function withClient(fn, options = {}) {
+  const config = options.config || loadConfig();
+  const ig = getClient({ config, requireSession: options.requireSession !== false });
+  try {
+    return await fn({ ig, config });
+  } catch (err) {
+    const explained = explainError(err);
+    if (options.autoPace !== false) await pace({ min: 300, max: 900 }).catch(() => {});
+    throw explained;
+  }
+}
+
+async function currentUser(ig) {
+  const session = loadSession();
+  if (session?.username) return session.username;
+  const user = await ig.account.currentUser();
+  return user.username;
+}
+
+module.exports = {
+  ask,
+  askSecret,
+  buildClient,
+  login,
+  verifyCheckpoint,
+  getClient,
+  sessionInfo,
+  logout,
+  withClient,
+  currentUser,
+  explainError,
+  persistSession,
+};

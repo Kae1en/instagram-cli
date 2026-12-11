@@ -1,0 +1,22 @@
+{
+  "name": "instagram-cli",
+  "version": "1.0.0",
+  "description": "Terminal client for Instagram: uploads, reels, stories, DMs, automation, downloads, scheduling",
+  "bin": {
+    "insta": "./bin/insta.js"
+  },
+  "main": "src/cli.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node ./bin/insta.js",
+    "test": "node --test test/smoke.js"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "instagram-private-api": "^1.46.1",
+    "image-size": "^0.7.4"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "delays": { "min": 1500, "max": 4500, "jitter": 0.35 },
+  "limits": { "bulkFollow": 100, "bulkUnfollow": 100, "bulkDm": 50, "feedScan": 30 },
+  "auto": {
+    "keywords": ["price", "link", "info"],
+    "replies": [
+      "sent you a DM with the details — check requests",
+      "thanks for reaching out, back to you in a bit"
+    ],
+    "welcomeMessage": "thanks for the follow — here's what I post about",
+    "replyDelay": [8000, 25000],
+    "replyMax": 5,
+    "welcomeMax": 10
+  },
+  "download": { "dir": "~/.config/instagram-cli/downloads" },
+  "proxy": "",
+  "locale": "en_US"
+}
