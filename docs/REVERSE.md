@@ -202,6 +202,47 @@ A successful `submit_code.async` can embed a full `login_response` (with `IG-Set
 and the `sessionid` cookie) inside `layout.bloks_payload.action`. When that happens the
 account is logged in and no password is written — the CLI saves the session instead.
 
+## Login routes, verified live
+
+The bundled library's login endpoint is closed. Measured against instagram.com today:
+
+| route | endpoint | answer |
+|---|---|---|
+| app (legacy) | `POST /api/v1/accounts/login/` | `400 {"status":"fail","error_type":"needs_upgrade"}` — for every account, with a current version string or without |
+| web | `POST /api/v1/web/accounts/login/ajax/` | works — `{"user":true,"authenticated":true}` plus a `sessionid` Set-Cookie |
+| web 2FA | `POST /api/v1/web/accounts/login/ajax/two_factor/` | works — `400 {"message":"Invalid Parameters"}` on a bad identifier is a live route |
+| app (CAA) | `b.i.instagram.com` Bloks flow | works — reaches credential submit and reports `CAA_LOGIN_FALLBACK` for bad credentials |
+
+`/api/v1/web/accounts/two_factor_login/ajax/` is a 404. It was used before; it is not the route.
+
+### The web request, field by field
+
+Fields: `username`, `enc_password` = `#PWD_INSTAGRAM_BROWSER:0:<ts>:<base64 plaintext>`,
+`queryParams={}`, `optIntoOneTap=false`, `stopDeletionNonce=`, `stopDeletionTS=`, `lsd`,
+`jazoest`, `_csrftoken`. Headers: `x-csrftoken`, `x-ig-app-id: 936619743392459`,
+`x-ig-www-claim: 0`, `x-asbd-id: 129477`, `x-requested-with: XMLHttpRequest`,
+`x-instagram-ajax: <rollout_hash>`, `x-fb-lsd: <lsd>`, referer/origin on instagram.com.
+
+- `lsd` and `rollout_hash` are served in the login page HTML and rotate per session.
+- `jazoest` is `"2"` + the sum of the csrftoken's character codes.
+- `trustedDeviceRecords` is sent by other tools and answers **HTTP 500** here. Verified by
+  bisecting one field at a time against the live endpoint. It is deliberately absent.
+- `{"user":true,"authenticated":false,"status":"ok"}` is the wrong-credentials answer. It
+  carries no message. Anything that reads it as "no such user" is guessing.
+
+### Two bugs that mattered
+
+1. `cookieString()` used the tough-cookie callback form. The library's jar is
+   request-promise's `RequestJar`, which is promise-based — the callback never fires, so
+   every CAA login hung forever at the first request. Fixed with a dual-shape `jarCall()`
+   and a 1 s ceiling.
+2. The password encryption key is returned on the headers of
+   **`POST /api/v1/launcher/sync/`**, not `qe/sync` (which now answers 404). Without it,
+   the CAA flow stopped at "instagram did not provide a password encryption key".
+
+`insta login --routes` runs each route and prints the verdict, so a refusal names itself:
+route, http status, verdict, and what Instagram actually said.
+
 ## Endpoint classes
 Pacing treats classes differently because Instagram does. `trace` labels every route:
 

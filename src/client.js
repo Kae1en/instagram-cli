@@ -18,6 +18,7 @@ const compat = require('./compat');
 const caa = require('./caa');
 const totp = require('./totp');
 const browser = require('./browser');
+const loginroutes = require('./loginroutes');
 const { applyCookies } = browser;
 const { say, paint, out, pace } = require('./util');
 
@@ -203,6 +204,14 @@ async function loginWithCaa({
   return { ig, user: me, method: 'caa' };
 }
 
+// Print what each login route answers, without hiding behind one error message.
+async function probeRoutes({ identifier, password, config = loadConfig() } = {}) {
+  const ig = buildClient(config);
+  resilience.generateDevice(ig, identifier);
+  const probe = await loginroutes.probeRoutes({ identifier, password });
+  return probe;
+}
+
 async function login({ username, password, config = loadConfig() }) {
   if (!username) throw new Error('username or email required: insta login -u <username|email>');
   const ig = buildClient(config);
@@ -240,9 +249,15 @@ async function login({ username, password, config = loadConfig() }) {
         trustThisDevice: '1',
       });
     } else if (needsUpgrade(err)) {
-      // The legacy endpoint is closed for this account — go through the app flow.
+      // The legacy endpoint is closed for this account — go through the app flow,
+      // and if the app flow cannot finish, the web endpoint is the last word.
       say.warn('instagram wants the app login flow — switching to it');
-      return loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
+      try {
+        return await loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
+      } catch (caaError) {
+        say.warn(`app login refused (${caaError.message.slice(0, 80)}) — trying the web endpoint`);
+        return loginWithWeb({ identifier: username, password: pass, config });
+      }
     } else if (err instanceof IgCheckpointError) {
       try {
         return await loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
@@ -308,14 +323,17 @@ async function loginWithWeb({ identifier, password, config = loadConfig(), onTwo
   let pass = password || process.env.INSTA_PASSWORD;
   if (!pass) pass = await askSecret(`password for ${identifier}: `);
 
-  const result = await browser.webLogin({
+  const config_ = config;
+  const result = await loginroutes.webLogin({
     identifier,
     password: pass,
     onTwoFactor: onTwoFactor || (async () => ask('2FA code: ')),
+    totpSecret: totpSecret(config_),
+    totp,
   });
 
   let cookies = result.cookies;
-  const pk = result.user?.pk;
+  const pk = result.user?.pk || result.body?.userId;
   if (pk && !cookies.some((cookie) => cookie.name === 'ds_user_id')) {
     cookies = [...cookies, { name: 'ds_user_id', value: String(pk), domain: '.instagram.com', secure: true }];
   }
@@ -326,7 +344,7 @@ async function loginWithWeb({ identifier, password, config = loadConfig(), onTwo
   const me = await ig.account.currentUser();
   resilience.rememberDevice(ig, me.username);
   await persistSession(ig, me.username);
-  return { ig, user: me, method: 'web' };
+  return { ig, user: me, method: result.route || 'web' };
 }
 
 function getClient({ config = loadConfig(), requireSession = true } = {}) {
@@ -434,6 +452,7 @@ module.exports = {
   forgetCredentials,
   reauthenticate,
   loginWithWeb,
+  probeRoutes,
   verifyCheckpoint,
   getClient,
   sessionInfo,

@@ -91,10 +91,48 @@ function buildProgram() {
     .option('--sessionid <id>', 'log in with a sessionid cookie')
     .option('--cookies <header>', 'paste a cookie header from devtools')
     .option('--remember', 'store the credentials (0600); supplied passwords are saved by default')
+    .option('--routes', 'show what each login route answers, then stop')
     .option('--no-map', 'skip the capability map after login')
     .action(async (options) => {
       const browser = require('./browser');
       const capability = require('./capability');
+
+      if (options.routes) {
+        // Every route answers; print the answers instead of collapsing them into one
+        // error. This is the diagnostic that replaced "everything is refused".
+        let pass = options.password || process.env.INSTA_PASSWORD;
+        if (!pass && process.stdin.isTTY && !isJson()) {
+          pass = await client.askSecret(`password for ${options.username || 'the account'}: `);
+        }
+        if (!options.username) throw new Error('--routes needs -u <username|email>');
+        const probe = await client.probeRoutes({ identifier: options.username, password: pass });
+        const rows = probe.results.map((entry) => ({
+          route: entry.route,
+          http: String(entry.status),
+          verdict: entry.verdict,
+          what: entry.detail.slice(0, 72),
+        }));
+        if (!isJson()) {
+          table(rows, [
+            { label: 'ROUTE', value: (row) => row.route },
+            { label: 'HTTP', value: (row) => row.http },
+            { label: 'VERDICT', value: (row) => row.verdict },
+            { label: 'WHAT IT SAID', value: (row) => row.what },
+          ]);
+          const ok = probe.results.find((entry) => entry.verdict === 'ok');
+          if (ok) say.ok(`route "${ok.route}" authenticated — rerun without --routes to keep the session`);
+          else say.warn('no route authenticated with these credentials');
+        }
+        out({ results: probe.results });
+        if (probe.session?.cookies) {
+          // A working probe handed back cookies; keep them rather than asking again.
+          const result = await client.loginWithCookies({ cookies: probe.session.cookies, username: options.username });
+          if (!isJson()) say.ok(`logged in as @${result.user.username}`);
+          out({ ok: true, username: result.user.username, method: 'web' });
+        }
+        return;
+      }
+
       let user;
       let ig;
       let captured = null;

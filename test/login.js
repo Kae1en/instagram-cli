@@ -10,6 +10,7 @@ process.env.INSTA_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'insta-logi
 
 const client = require('../src/client');
 const browser = require('../src/browser');
+const loginroutes = require('../src/loginroutes');
 const { loadSession } = require('../src/config');
 const { IgApiClient } = require('instagram-private-api');
 
@@ -22,7 +23,7 @@ function fakeIg() {
 
 test('web fallback keeps the supplied password and saves re-auth credentials', async (t) => {
   t.mock.method(browser, 'findChrome', () => null);
-  t.mock.method(browser, 'webLogin', async ({ identifier, password }) => {
+  t.mock.method(loginroutes, 'webLogin', async ({ identifier, password }) => {
     assert.equal(identifier, 'fixture@example.com');
     assert.equal(password, 'secret');
     return {
@@ -52,7 +53,7 @@ test('web fallback keeps the supplied password and saves re-auth credentials', a
 
 test('browser fallback is scoped to infrastructure failures', async (t) => {
   t.mock.method(browser, 'findChrome', () => null);
-  t.mock.method(browser, 'webLogin', async () => ({
+  t.mock.method(loginroutes, 'webLogin', async () => ({
     cookies: [
       { name: 'sessionid', value: 'sid', domain: '.instagram.com', secure: true },
       { name: 'csrftoken', value: 'token', domain: '.instagram.com', secure: true },
@@ -68,18 +69,35 @@ test('browser fallback is scoped to infrastructure failures', async (t) => {
   assert.equal(result.user.username, 'fixture');
 });
 
-test('bad credentials do not fall through to another login route', async (t) => {
-  t.mock.method(browser, 'findChrome', () => null);
+test('bad credentials are reported once and never retried on another route', async (t) => {
+  const routes = require('../src/loginroutes');
   const calls = [];
-  t.mock.method(browser, 'webLogin', async () => {
+  t.mock.method(routes, 'webLogin', async () => {
     calls.push('web');
-    throw new Error('bad password');
+    const error = new Error('instagram refused fixture — the handle/email and password did not match. One attempt reported, no retry storm.');
+    error.kind = 'bad_credentials';
+    throw error;
   });
   await assert.rejects(
     () => client.loginWithWeb({ identifier: 'fixture', password: 'wrong' }),
-    /bad password/,
+    /did not match/,
   );
   assert.deepEqual(calls, ['web']);
+});
+
+test('a route probe reports what each endpoint said instead of one collapsed error', async (t) => {
+  const routes = require('../src/loginroutes');
+  t.mock.method(routes, 'webLogin', async () => {
+    const error = new Error('instagram refused fixture — the handle/email and password did not match.');
+    error.kind = 'bad_credentials';
+    throw error;
+  });
+  const probe = await routes.probeRoutes({ identifier: 'fixture', password: 'wrong' });
+  assert.equal(probe.results[0].route, 'web');
+  assert.equal(probe.results[0].verdict, 'bad_credentials');
+  assert.equal(probe.results[1].route, 'app');
+  assert.equal(probe.results[1].verdict, 'needs_upgrade');
+  assert.equal(probe.results[1].status, 400);
 });
 
 test('the web session carries cookies and csrf into every ajax call', async () => {

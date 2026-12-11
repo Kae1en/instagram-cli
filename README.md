@@ -247,6 +247,7 @@ terminal.
 
 ```bash
 insta login -u yourname -p 'secret'   # switches automatically when needed
+insta login -u yourname -p 'secret' --routes   # what each route says, then stop
 insta login --caa -u yourname         # force the app flow
 insta login --caa --sms -u yourname   # ask instagram for the code by SMS
 ```
@@ -314,6 +315,7 @@ includes the cookie jar and device fingerprint, so later runs look like the same
 | `insta login --browser [--keep-open]` | force the browser route |
 | `insta login --api` | force the API/web endpoint, no browser |
 | `insta login --caa [--sms]` | force the Android app login flow (handles 2FA) |
+| `insta login --routes` | run every login route and print what each one answered |
 | `insta totp [--secret <base32>]` | authenticator codes, and save a secret for automatic 2FA |
 | `insta recover [query] [--code] [--password] [--link]` | forgot-password flow, end to end |
 | `insta recover --lookup <email\|phone\|user>` | resolve an identifier to a username and its reset channels |

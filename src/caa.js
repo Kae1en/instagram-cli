@@ -412,14 +412,30 @@ function extractEmbeddedLogin(result) {
 
 // --- the flow ----------------------------------------------------------------
 
-function jarSet(ig, cookie, url) {
+// The library's cookie jar is request-promise's RequestJar, which wraps tough-cookie
+// with promise-returning methods — the plain callback form is accepted and then never
+// called, which hangs the login forever. Support both shapes, and never wait on either
+// for more than a moment: a stuck jar must not become a stuck terminal.
+function jarCall(jar, method, args) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value === undefined || value === null ? '' : value);
+    };
     try {
-      ig.state.cookieJar.setCookie(cookie, url, () => resolve());
+      const result = jar[method](...args, (error, value) => finish(error ? '' : value));
+      if (result && typeof result.then === 'function') result.then((value) => finish(value), () => finish(''));
     } catch {
-      resolve();
+      finish('');
     }
+    setTimeout(() => finish(''), 1000);
   });
+}
+
+function jarSet(ig, cookie, url) {
+  return jarCall(ig.state.cookieJar, 'setCookie', [cookie, url]);
 }
 
 class CaaLogin {
@@ -651,14 +667,7 @@ class CaaLogin {
   }
 
   cookieString(url) {
-    const jar = this.ig.state.cookieJar;
-    return new Promise((resolve) => {
-      try {
-        jar.getCookieString(url, (err, value) => resolve(err ? '' : value));
-      } catch {
-        resolve('');
-      }
-    });
+    return jarCall(this.ig.state.cookieJar, 'getCookieString', [url]);
   }
 
   // Header set of the current Android app, as sent by instagrapi.
@@ -754,17 +763,28 @@ class CaaLogin {
     );
   }
 
+  // The RSA pair used for the `#PWD_INSTAGRAM:4:` envelope comes back on the response
+  // HEADERS of launcher/sync, not in its body. qe/sync is the older carrier and now
+  // answers 404 on this host, so launcher/sync goes first. Verified live: key id 226.
   async syncPasswordEncryptionKeys() {
     if (this.ig.state.passwordEncryptionPubKey) {
       this.ig.state.passwordEncryptionKeyId ??= 1;
       return;
     }
-    try {
-      const response = await this.transport.get('/api/v1/qe/sync/', this.requestHeaders(), { timeoutMs: 10000 });
-      await this.updateState(response.headers, `https://${caaDomain}/api/v1/qe/sync/`);
-    } catch (error) {
-      debug(`password key sync failed: ${error.message}`);
+    const form = new URLSearchParams({ id: this.ig.state.uuid, server_config_retrieval: '1' }).toString();
+    for (const [path, body] of [['/api/v1/launcher/sync/', form], ['/api/v1/qe/sync/', form]]) {
+      try {
+        const response = await this.transport.post(path, body, this.requestHeaders(), { timeoutMs: 15000 });
+        await this.updateState(response.headers, `https://${caaDomain}${path}`);
+        if (this.ig.state.passwordEncryptionPubKey) {
+          debug(`password key from ${path} (id ${this.ig.state.passwordEncryptionKeyId})`);
+          return;
+        }
+      } catch (error) {
+        debug(`${path} key sync failed: ${error.message}`);
+      }
     }
+    debug('no password encryption key returned by launcher/sync or qe/sync');
   }
 
   async prepare(username) {
