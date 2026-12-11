@@ -51,3 +51,40 @@ test('command display masks passwords', () => {
   assert.match(shown, /••••••••/);
   assert.doesNotMatch(shown, /super-secret/);
 });
+
+test('the palette is built from the real command tree', () => {
+  const { catalog, tokens } = require('../src/ui');
+  const rows = catalog();
+  assert.ok(rows.length >= 40, `catalog has ${rows.length} entries`);
+  assert.ok(rows.some((row) => row.name === 'post reel'));
+  assert.ok(rows.some((row) => row.name === 'auto run'));
+  assert.ok(rows.some((row) => row.name === 'trace'));
+  assert.ok(rows.every((row) => row.description), 'every command explains itself');
+  assert.deepEqual(tokens('post reel "./my clip.mp4" -c "ship it"'), [
+    'post',
+    'reel',
+    './my clip.mp4',
+    '-c',
+    'ship it',
+  ]);
+});
+
+test('typing /help at the front door lists the commands', () => {
+  const output = menu('/help\nq\n');
+  assert.match(output, /\/login/);
+  assert.match(output, /\/trace/);
+  assert.match(output, /\/post reel/);
+  assert.match(output, /type \/name/);
+});
+
+test('an unknown slash command suggests the nearest one and keeps running', () => {
+  const output = menu('/sttus\nq\n');
+  assert.match(output, /no command "\/sttus"/);
+  assert.match(output, /did you mean \/status/);
+  assert.match(output, /closed\. run/);
+});
+
+test('a bare command line runs without the slash', () => {
+  const output = menu('whoami\nq\n');
+  assert.match(output, /insta whoami/);
+});

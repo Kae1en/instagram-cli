@@ -9,7 +9,7 @@ const { stdin, stdout } = require('process');
 const { spawn } = require('child_process');
 const path = require('path');
 
-const { say, paint } = require('./util');
+const { say, paint, table } = require('./util');
 const { loadConfig, loadSession } = require('./config');
 
 const BIN = path.join(__dirname, '..', 'bin', 'insta.js');
@@ -29,6 +29,15 @@ function input() {
     if (waiters.length) waiters.shift()(line);
     else pending.push(line);
   });
+  // Tab completes /commands, so nobody has to memorise a name.
+  rl.completer = (line) => {
+    if (!line.startsWith('/')) return [[], line];
+    const partial = line.slice(1);
+    const names = catalog()
+      .map((row) => `/${row.name}`)
+      .filter((name) => name.startsWith(`/${partial}`));
+    return [names.length ? names : ['/help'], line];
+  };
   return rl;
 }
 
@@ -41,6 +50,115 @@ function readLine() {
 // Commands that read stdin get it; everything else gets /dev/null so the menu keeps
 // its own input stream intact.
 const INTERACTIVE = new Set(['login', 'verify', 'unlock']);
+
+// --- command palette ---------------------------------------------------------
+
+// Built from the real commander tree the first time someone types "/", so the
+// palette can never drift from the commands that actually exist. It is lazy on
+// purpose: opening the menu must not load the Instagram client.
+let paletteCache = null;
+
+function catalog() {
+  if (paletteCache) return paletteCache;
+  const { buildProgram } = require('./cli');
+  const program = buildProgram();
+  const rows = [];
+  for (const command of program.commands) {
+    const subs = command.commands || [];
+    if (subs.length) {
+      for (const sub of subs) {
+        rows.push({
+          name: `${command.name()} ${sub.name()}`,
+          group: command.name(),
+          description: sub.description() || '',
+          args: [command.name(), sub.name()],
+        });
+      }
+    } else {
+      rows.push({
+        name: command.name(),
+        group: command.name(),
+        description: command.description() || '',
+        args: [command.name()],
+      });
+    }
+  }
+  paletteCache = rows;
+  return rows;
+}
+
+function tokens(line) {
+  return line.match(/"[^"]*"|'[^']*'|\S+/g)?.map((part) => part.replace(/^['"]|['"]$/g, '')) ?? [];
+}
+
+function editDistance(a, b) {
+  const rows = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 0; j <= b.length; j += 1) rows[0][j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      rows[i][j] = Math.min(
+        rows[i - 1][j] + 1,
+        rows[i][j - 1] + 1,
+        rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+  }
+  return rows[a.length][b.length];
+}
+
+function resolveCommand(name) {
+  const rows = catalog();
+  const exact = rows.find((row) => row.name === name);
+  if (exact) return exact;
+  const single = rows.filter((row) => row.name.split(' ')[0] === name);
+  if (single.length === 1) return single[0];
+  const prefixed = rows.filter((row) => row.name.startsWith(name));
+  if (prefixed.length === 1) return prefixed[0];
+  return null;
+}
+
+function printCatalog() {
+  const rows = catalog();
+  rule('commands', 'type /name, or a number, or a bare command line');
+  table(rows, [
+    { label: 'COMMAND', value: (row) => `/${row.name}` },
+    { label: 'WHAT IT DOES', value: (row) => row.description.slice(0, 58) },
+  ]);
+  stdout.write(`${paint('dim', '  /help  shows this · /login  signs in · /post  publishes · /exit  leaves')}\n`);
+  stdout.write(`${paint('dim', '  or type the same command without the slash:  post ./clip.mp4 -c "ship it"')}\n`);
+}
+
+// Runs one slash line. Returns 'exit' only when the user asked to leave.
+async function slash(line) {
+  const parts = tokens(line.replace(/^\//, ''));
+  const name = String(parts[0] || '').toLowerCase();
+  const rest = parts.slice(1);
+
+  if (!name || name === 'help' || name === 'commands' || name === '?') {
+    printCatalog();
+    return 'ran';
+  }
+  if (name === 'exit' || name === 'quit' || name === 'q') return 'exit';
+  if (name === 'menu') return 'menu';
+
+  const row = resolveCommand(name);
+  if (!row) {
+    // Short names need a near miss; long ones can be a couple of edits off.
+    const limit = name.length > 4 ? 2 : 1;
+    const near = catalog()
+      .map((entry) => ({ entry, distance: editDistance(name, entry.name.split(' ')[0]) }))
+      .filter(({ distance }) => distance <= limit)
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 3)
+      .map(({ entry }) => `/${entry.name}`);
+    say.warn(`no command "/${name}"${near.length ? ` — did you mean ${near.join(', ')}?` : ' — type / for the list'}`);
+    return 'ran';
+  }
+  await run([...row.args, ...rest]);
+  return 'ran';
+}
+
+// --- end command palette -----------------------------------------------------
 
 function rule(title, subtitle = '') {
   const width = 56;
@@ -66,10 +184,24 @@ async function choose(title, items, { back = 'back', hint = '', subtitle = '' } 
   while (true) {
     stdout.write(`\n${paint('cyan', 'insta')} ${paint('dim', '›')} `);
     const answer = (await readLine()).trim();
+    if (answer.startsWith('/')) {
+      // The palette works from every screen, not just the front door.
+      const result = await slash(answer);
+      if (result === 'exit') return null;
+      continue;
+    }
     if (answer === '0' || /^q(uit)?$/i.test(answer)) return null;
     const index = Number(answer);
     if (Number.isInteger(index) && index >= 1 && index <= items.length) return items[index - 1];
-    say.warn(`pick 1-${items.length}, or 0 to go back`);
+    // A bare command line works too: "status", "post ./clip.mp4 -c hi".
+    const bare = tokens(answer);
+    const bareName = String(bare[0] || '').toLowerCase();
+    const bareCommand = bareName ? resolveCommand(bareName) : null;
+    if (bareCommand) {
+      await run([...bareCommand.args, ...bare.slice(1)]);
+      continue;
+    }
+    say.warn(`pick 1-${items.length}, 0 to go back, or / for every command`);
   }
 }
 
@@ -533,39 +665,32 @@ function overview() {
 }
 
 async function menu() {
-  const screens = {
-    Account: accountScreen,
-    Post: postScreen,
-    'Feed and reels': feedScreen,
-    Engage: engageScreen,
-    'Direct messages': dmScreen,
-    'Follow and unfollow': socialScreen,
-    Download: downloadScreen,
-    Schedule: scheduleScreen,
-    Automation: autoScreen,
-    Settings: settingsScreen,
-  };
+  const groups = [
+    { label: 'Account', note: 'status, login, doctor', screen: accountScreen },
+    { label: 'Post', note: 'publish now or later · reels, photos, stories', screen: postScreen },
+    { label: 'Feed and reels', note: 'browse, watch, view stories', screen: feedScreen },
+    { label: 'Engage', note: 'like, save, comment', screen: engageScreen },
+    { label: 'Direct messages', note: 'inbox, send, search', screen: dmScreen },
+    { label: 'Follow and unfollow', note: 'single, bulk, fans, ghosts', screen: socialScreen },
+    { label: 'Download', note: 'posts, accounts, saved', screen: downloadScreen },
+    { label: 'Schedule', note: 'queue and run scheduled posts', screen: scheduleScreen },
+    { label: 'Automation', note: 'replies, welcome, autopilot', screen: autoScreen },
+    { label: 'Settings', note: 'config, pacing, safety, request map', screen: settingsScreen },
+  ];
 
   while (true) {
-    const choice = await choose('insta', [
-      { label: 'Account', note: 'status, login, doctor' },
-      { label: 'Post', note: 'publish now or later · reels, photos, stories' },
-      { label: 'Feed and reels', note: 'browse, watch, view stories' },
-      { label: 'Engage', note: 'like, save, comment' },
-      { label: 'Direct messages', note: 'inbox, send, search' },
-      { label: 'Follow and unfollow', note: 'single, bulk, fans, ghosts' },
-      { label: 'Download', note: 'posts, accounts, saved' },
-      { label: 'Schedule', note: 'queue and run scheduled posts' },
-      { label: 'Automation', note: 'replies, welcome, autopilot' },
-      { label: 'Settings', note: 'config, pacing, safety' },
-    ], { back: 'quit', subtitle: overview(), hint: 'number to open · 0 to quit · q cancels a prompt' });
-
+    const choice = await choose('insta', groups.map(({ label, note }) => ({ label, note })), {
+      back: 'quit',
+      subtitle: overview(),
+      hint: 'number to open · / for every command · type a command directly · q quits',
+    });
     if (!choice) break;
-    await screens[choice.label]();
+    const group = groups.find((entry) => entry.label === choice.label);
+    if (group) await group.screen();
   }
 
   stdout.write(`\n${paint('dim', '  closed. run `insta` to return.')}\n\n`);
   rl?.close();
 }
 
-module.exports = { menu, choose, ask, confirm, run, displayCommand };
+module.exports = { menu, choose, ask, confirm, run, displayCommand, catalog, tokens, slash };

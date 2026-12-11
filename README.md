@@ -8,6 +8,27 @@ Built on the private mobile API via [`instagram-private-api`](https://github.com
 Pure JavaScript, no native build step, runs on Node 18+ and installs on Android/Termux
 with `npm install`.
 
+## Start here
+
+```bash
+insta                 # the launch command — menu, numbers and a /command palette
+```
+
+```
+────────────────────────────────────────────────────────
+ insta
+ @account · auto-recovery on · 3 scheduled · 1500-4500ms pacing
+────────────────────────────────────────────────────────
+  1  Account       status, login, doctor
+  2  Post          publish now or later · reels, photos, stories
+  ...
+insta › /
+/login   log in   /post reel  publish a reel   /auto run  autopilot   ...
+insta › /post reel ./clip.mp4 -c "new drop"
+```
+
+Prefer flags? Same engine underneath:
+
 ```
 insta post reel launch.mp4 -c "new drop" --audio "phonk"
 insta dm inbox
@@ -94,7 +115,7 @@ The extracted folder can be deleted afterward. All installation routes end with
 ## Menu mode
 
 ```bash
-insta            # opens the menu
+insta            # opens the menu — the launch command
 insta menu       # same thing, explicit
 ```
 
@@ -105,33 +126,31 @@ insta menu       # same thing, explicit
 ────────────────────────────────────────────────────────
   1  Account
      status, login, doctor
-  2  Post
-     publish now or later · reels, photos, stories
-  3  Feed and reels
-     browse, watch, view stories
-  4  Engage
-     like, save, comment
-  5  Direct messages
-     inbox, send, search
-  6  Follow and unfollow
-     single, bulk, fans, ghosts
-  7  Download
-     posts, accounts, saved
-  8  Schedule
-     queue and run scheduled posts
-  9  Automation
-     replies, welcome, autopilot
+  ...
  10  Settings
      config, pacing, safety, request map
- number to open · 0 to quit · q cancels a prompt
+ number to open · / for every command · type a command directly · q quits
   0  quit
 ```
 
+Three ways to drive it, all from the same prompt:
+
+| type this | what happens |
+|---|---|
+| `2` | opens group 2 (Post) and asks follow-up questions |
+| `/` or `/help` | lists every command with a one-line description |
+| `/post reel ./clip.mp4 -c "ship it"` | runs that exact command |
+| `post reel ./clip.mp4 -c "ship it"` | same thing without the slash |
+| `q` | leaves the menu (inside a group, `0` goes back) |
+
+The palette is generated from the real command tree, so it can never drift out of date.
+Tab completes after `/`, a typo gets a suggestion (`/sttus` → `did you mean /status?`),
+and any command can be scripted later exactly as it was typed here.
+
 Every entry asks only what it needs, then hands off to the same command layer.
-`0` goes back one level; `q` cancels a prompt. Posting accepts either an immediate
-caption or a publication date, so publishing and scheduling share one flow. Commands
-finish with a visible success/failure marker and passwords are never echoed in the
-equivalent command line.
+Posting accepts either an immediate caption or a publication date, so publishing and
+scheduling share one flow. Commands finish with a visible success/failure marker and
+passwords are never echoed in the equivalent command line.
 Nothing is hidden behind the menu that is not also a flag — the menu is a front door,
 not a different tool.
 

@@ -33,6 +33,36 @@ Typical minute:
   message: thanks for following
 ```
 
+### The / palette
+
+Forgot which number something is? Type `/` at any prompt and every command is listed
+with what it does:
+
+```
+insta › /
+```
+
+```
+COMMAND        WHAT IT DOES
+/login         log in and save the session (browser, cookies or password)
+/post reel     publish a reel
+/auto run      continuous autopilot: reply, welcome, engage, view, watch, unfollow
+/trace         reverse-engineered request map
+...
+```
+
+Type the command straight, with or without the slash — arguments work exactly as they
+do in a script:
+
+```
+insta › /post reel ./clips/launch.mp4 -c "new drop"
+insta › status
+insta › /doctor
+```
+
+Tab completes after `/`. A typo gets a suggestion: `/sttus` → `did you mean /status?`.
+`/help` reprints the list, `/exit` leaves, and `/menu` returns to the numbers.
+
 `insta menu` is the same thing if you want to be explicit. Everything below is the
 flag form, for scripts and cron.
 
