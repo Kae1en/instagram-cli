@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { Command } = require('commander');
 
-const { loadConfig, saveConfig, setConfigPath, PATHS, DEFAULTS } = require('./config');
+const { loadConfig, saveConfig, setConfigPath, loadSession, PATHS, DEFAULTS } = require('./config');
 const { say, out, parseList, table, formatDate, human, paint, ensureFile, readLines, isDryRun, isJson } = require('./util');
 const client = require('./client');
 const publisher = require('./publish');
@@ -1700,6 +1700,205 @@ function buildProgram() {
         { label: 'WHEN', value: (r) => r.when },
       ]);
       if (require('./util').isJson()) out(rows);
+    });
+
+  // --- android: talk to the private mobile API as the app does -----------------
+  const resilience = require('./resilience');
+  const android = program
+    .command('android')
+    .description('emulated Android client: identity, raw private-API calls, route probes');
+
+  android
+    .command('device')
+    .description('show the emulated phone this client presents to instagram')
+    .option('--host <host>', 'api host', 'i.instagram.com')
+    .action((options) => {
+      const { AndroidClient } = require('./android');
+      const config = loadConfig();
+      const ig = client.buildClient(config);
+      const user = loadSession() || {};
+      const device = resilience.generateDevice(ig, user.username || 'insta');
+      const emulated = new AndroidClient(ig, { seed: user.username || 'insta', host: options.host });
+      const report = emulated.report();
+      if (require('./util').isJson()) {
+        out(report);
+        return;
+      }
+      say.head(`${report.device} · Android ${report.android} (sdk ${report.sdk}) · ${report.screen}`);
+      say.dim(`build   ${report.build}`);
+      say.dim(`ua      ${report.userAgent}`);
+      for (const [key, value] of Object.entries(report.ids)) {
+        say.dim(`${key.padEnd(14)}${value}`);
+      }
+      if (device) say.dim(`fingerprint loaded for @${user.username}`);
+    });
+
+  android
+    .command('call <method> <path>')
+    .description('hit one private endpoint exactly as the emulated client would')
+    .option('--form <pair>', 'form field k=v, repeatable', (value, previous) => [...previous, value], [])
+    .option('--query <pair>', 'query field k=v, repeatable', (value, previous) => [...previous, value], [])
+    .option('--header <pair>', 'extra header k=v, repeatable', (value, previous) => [...previous, value], [])
+    .option('--signed', 'wrap the form in the signed_body envelope')
+    .option('--timeout <ms>', 'request timeout', '30000')
+    .option('--raw', 'print the response body verbatim')
+    .action(async (method, path, options) => {
+      const { AndroidClient } = require('./android');
+      const config = loadConfig();
+      const ig = client.buildClient(config);
+      const session = loadSession() || {};
+      if (session.state) ig.state.deserialize(session.state);
+      resilience.generateDevice(ig, session.username || 'insta');
+      const emulated = new AndroidClient(ig, { seed: session.username || 'insta' });
+
+      const pairs = (list) =>
+        Object.fromEntries(
+          list.map((entry) => {
+            const at = entry.indexOf('=');
+            if (at === -1) throw new Error(`expected k=v, got ${entry}`);
+            return [entry.slice(0, at), entry.slice(at + 1)];
+          }),
+        );
+
+      const response = await emulated.call(method, path, {
+        form: pairs(options.form),
+        query: pairs(options.query),
+        headers: pairs(options.header),
+        signed: Boolean(options.signed),
+        timeoutMs: Number(options.timeout),
+      });
+      emulated.close();
+
+      if (options.raw) {
+        process.stdout.write(response.body || '');
+        return;
+      }
+      if (require('./util').isJson()) {
+        out({ status: response.statusCode, body: response.json ?? response.text });
+        return;
+      }
+      say.info(`${response.method} ${response.path.split('?')[0]} → ${response.statusCode}`);
+      const body = response.json;
+      if (body) process.stdout.write(JSON.stringify(body, null, 2) + '\n');
+      else process.stdout.write((response.text || '').slice(0, 4000) + '\n');
+      const headers = response.headers;
+      const stateish = ['x-ig-set-www-claim', 'ig-set-authorization', 'ig-set-password-encryption-key-id', 'ig-set-x-mid'];
+      for (const name of stateish) {
+        if (headers[name]) say.dim(`${name}: ${String(headers[name]).slice(0, 40)}`);
+      }
+    });
+
+  android
+    .command('probe [group]')
+    .description('sweep the private API route groups and report what this client can reach')
+    .action(async (group) => {
+      const { AndroidClient, ROUTES } = require('./android');
+      const config = loadConfig();
+      const ig = client.buildClient(config);
+      const session = loadSession() || {};
+      if (session.state) ig.state.deserialize(session.state);
+      resilience.generateDevice(ig, session.username || 'insta');
+      const emulated = new AndroidClient(ig, { seed: session.username || 'insta' });
+
+      const groups = group ? [group] : Object.keys(ROUTES);
+      for (const name of groups) {
+        if (!ROUTES[name]) throw new Error(`unknown group ${name} — one of ${Object.keys(ROUTES).join(', ')}`);
+      }
+
+      const rows = [];
+      for (const name of groups) {
+        for (const route of ROUTES[name]) {
+          const [result] = await emulated.probe([{ ...route, query: route.query, form: route.form }]);
+          rows.push({ group: name, ...result });
+        }
+      }
+      emulated.close();
+
+      if (require('./util').isJson()) {
+        out(rows);
+        return;
+      }
+      table(rows, [
+        { label: 'GROUP', value: (r) => r.group },
+        { label: 'METHOD', value: (r) => r.method },
+        { label: 'ROUTE', value: (r) => r.path },
+        { label: 'HTTP', value: (r) => r.status },
+        { label: 'SAID', value: (r) => (r.errorType ? String(r.errorType).slice(0, 44) : 'ok') },
+      ]);
+      const reachable = rows.filter((r) => r.ok).length;
+      say.info(`${reachable}/${rows.length} routes answered ok`);
+    });
+
+  android
+    .command('login')
+    .description('log in over the private mobile API as the emulated client')
+    .option('-u, --username <username>', 'handle or email')
+    .option('-p, --password <password>', 'password (else INSTA_PASSWORD or a prompt)')
+    .option('--keep', 'save the session on success')
+    .action(async (options) => {
+      const { AndroidClient } = require('./android');
+      const config = loadConfig();
+      const ig = client.buildClient(config);
+      const saved = loadSession() || {};
+      const username = options.username || saved.username;
+      const password = options.password || process.env.INSTA_PASSWORD || (await client.askSecret('password: '));
+      if (!username) throw new Error('need a username — insta android login -u <handle>');
+      if (!password) throw new Error('need a password — -p, INSTA_PASSWORD, or the prompt');
+
+      resilience.generateDevice(ig, username);
+      const emulated = new AndroidClient(ig, { seed: username });
+
+      // 1. Seed the RSA pair from launcher/sync. It arrives on headers, not in the body.
+      const sync = await emulated.post('/api/v1/launcher/sync/', {
+        id: emulated.identity.uuid,
+        server_config_retrieval: '1',
+      });
+      const primed = Boolean(ig.state.passwordEncryptionPubKey);
+      if (!isJson()) {
+        say.dim(`launcher/sync ${sync.statusCode} · password key ${primed ? `id ${ig.state.passwordEncryptionKeyId}` : 'missing'}`);
+      }
+      if (!primed) throw new Error('instagram did not return a password encryption key');
+
+      // 2. Seal the password and submit it inside the signed envelope.
+      const { encrypted, time } = ig.account.encryptPassword(password);
+      const response = await emulated.postSigned('/api/v1/accounts/login/', {
+        username,
+        enc_password: `#PWD_INSTAGRAM:4:${time}:${encrypted}`,
+        guid: emulated.identity.uuid,
+        phone_id: emulated.identity.phoneId,
+        _csrftoken: ig.state.cookieCsrfToken,
+        device_id: emulated.identity.deviceId,
+        adid: emulated.identity.adid,
+        google_tokens: '[]',
+        login_attempt_count: 0,
+        country_codes: JSON.stringify([{ country_code: '1', source: 'default' }]),
+        jazoest: emulated.identity.jazoest,
+      });
+      emulated.close();
+
+      const body = response.json || {};
+      const verdict = body.authenticated
+        ? 'authenticated'
+        : body.two_factor_required
+          ? 'two_factor_required'
+          : body.checkpoint_url || body.message === 'checkpoint_required'
+            ? 'checkpoint'
+            : body.error_type || body.message || 'refused';
+
+      if (isJson()) {
+        out({ status: response.statusCode, verdict, body });
+      } else {
+        say.info(`${response.statusCode} · ${verdict}`);
+        if (body.message && body.message !== verdict) say.dim(String(body.message).slice(0, 140));
+        if (body.error_type) say.dim(`error_type: ${body.error_type}`);
+        if (body.two_factor_required) say.dim(`2FA via ${body.two_factor_info?.two_factor_identifier ? 'identifier returned' : 'no identifier'}`);
+      }
+
+      if (body.authenticated && options.keep) {
+        await client.persistSession(ig, body.logged_in_user?.username || username);
+        if (!isJson()) say.ok(`session saved for @${body.logged_in_user?.username || username}`);
+      }
+      if (!body.authenticated) process.exitCode = 1;
     });
 
   for (const command of program.commands) addGlobals(command);

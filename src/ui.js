@@ -712,6 +712,8 @@ async function settingsScreen() {
       { label: 'set a value', note: 'delays.min=4000' },
       { label: 'safety ledger', note: 'cooldowns, proxy, budget' },
       { label: 'reverse-engineered map', note: 'endpoints, classes, pacing gaps' },
+      { label: 'android client identity', note: 'the phone this CLI presents to instagram' },
+      { label: 'probe the private mobile API', note: 'which routes this client can reach' },
       { label: 'check for an update', note: 'compares with the published source' },
       { label: 'update insta', note: 'pull and install the newest build, no git' },
       { label: 'reset config' },
@@ -731,6 +733,11 @@ async function settingsScreen() {
       if (pair) await run(['config', 'set', pair]);
     } else if (label === 'safety ledger') await run(['safety']);
     else if (label === 'reverse-engineered map') await run(['trace', '--recent', '5']);
+    else if (label === 'android client identity') await run(['android', 'device']);
+    else if (label === 'probe the private mobile API') {
+      const group = await ask('group (identity, feed, social, config — blank for all)', { optional: true });
+      await run(['android', 'probe', ...(group ? [group] : [])]);
+    }
     else if (label === 'check for an update') await run(['update', '--check']);
     else if (label === 'update insta') {
       if (await confirm('pull and install the newest build now?')) await run(['update', '--force']);

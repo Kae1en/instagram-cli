@@ -12,7 +12,7 @@
   },
   "scripts": {
     "start": "node ./bin/insta.js",
-    "test": "node --test test/smoke.js test/resilience.js test/login.js test/ui.js test/trace.js test/pacing.js test/update.js test/caa.js test/recovery.js test/loginroutes.js"
+    "test": "node --test test/smoke.js test/resilience.js test/login.js test/ui.js test/trace.js test/pacing.js test/update.js test/caa.js test/recovery.js test/loginroutes.js test/android.js"
   },
   "dependencies": {
     "commander": "^15.1.0",

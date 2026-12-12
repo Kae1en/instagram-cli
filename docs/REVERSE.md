@@ -288,6 +288,54 @@ launcher/sync answers `400` with no key headers; the full CAA header set is what
 it answer, key id 226). With the key present the library skips qe/sync entirely and the
 route returns its real verdict.
 
+## The emulated Android client
+
+`src/android.js` is the layer underneath the library: device identity, the header set the
+current app sends, the `signed_body` envelope, HTTP/2 with an Android TLS profile, and a
+cookie jar shared with `IgApiClient` so both clients see one session.
+
+Identity is derived from the account seed, so a session always wakes up on the same phone:
+
+| id | shape | source |
+|---|---|---|
+| `uuid` / `X-IG-Device-ID` | RFC-4122 v4 | sha256(seed) bytes 0-36 |
+| `phoneId` | UUID v4 | sha256(seed) bytes 24-60 |
+| `deviceId` / `X-IG-Android-ID` | `android-` + 40 hex | sha256(seed) bytes 0-40 |
+| `androidId` | 16 hex | sha256(seed) bytes 40-56 |
+| `machineId` / `X-MID` | 32 hex | sha256(seed) bytes 48-80, replaced by `ig-set-x-mid` when the server sends one |
+
+The device block is a real phone from `compat.DEVICES` — manufacturer, model, build,
+sdk, dpi and resolution all come from one profile, so the `deviceString` and the user
+agent can never disagree.
+
+Signing is the app's, not the library's guess: `signed_body = <hex hmac-sha256(seed)>.<json>`
+with `ig_sig_key_version` beside it, and `breadcrumb()` for the base64 `SIGNATURE\nDATA\n`
+form that direct and search routes want.
+
+```bash
+insta android device                                  # the phone this CLI presents
+insta android call GET /api/v1/users/25025320/info/    # any private endpoint
+insta android call POST /api/v1/launcher/sync/ --form id=x --form server_config_retrieval=1
+insta android call POST /api/v1/launcher/sync/ --signed --form id=x   # signed envelope
+insta android probe                                   # every route group, one row each
+insta android login -u <handle>                       # password login over the mobile API
+```
+
+Measured through this client, logged out:
+
+| route | answer |
+|---|---|
+| `POST /api/v1/launcher/sync/` | `200` with the full config payload — the client is accepted |
+| `POST /api/v1/accounts/login/` | `400 needs_upgrade` — the same wall the library hits |
+| `GET /api/v1/friendships/show/<pk>/` | `403 login_required` |
+| `GET /api/v1/users/<pk>/info/` | `200 {"status":"fail","message":"We're sorry, but something went wrong."}` |
+| `GET /api/v1/qe/sync/` | `404` |
+
+`launcher/sync` answering 200 with a complete payload proves the header set, the TLS
+profile and the identity are all accepted. Every route that returns data needs a session
+cookie; none of them are reachable logged out, which is why `--sessionid` is the shortest
+path to a working install.
+
 ## Endpoint classes
 Pacing treats classes differently because Instagram does. `trace` labels every route:
 
