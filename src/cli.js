@@ -465,7 +465,7 @@ function buildProgram() {
       if (options.lookup) {
         if (!query) throw new Error('recover --lookup needs a username, email or phone');
         const found = await recovery.lookup({ ig, query });
-        out({ identity: found.identity, contact: recovery.contacts(found.body) });
+        if (isJson()) out({ identity: found.identity, contact: recovery.contacts(found.body), partial: found.partial });
         if (!isJson()) {
           const who = found.identity;
           say.info(who.username ? `@${who.username}${who.fullName ? ` — ${who.fullName}` : ''}` : 'no account matched');
@@ -473,6 +473,7 @@ function buildProgram() {
           if (who.phone) say.dim(`phone: ${who.phone}`);
           if (who.canEmail !== undefined) say.dim(`email reset: ${who.canEmail ? 'yes' : 'no'} · sms reset: ${who.canSms ? 'yes' : 'no'}`);
           if (who.corrected && who.corrected !== query) say.dim(`instagram corrected the input to ${who.corrected}`);
+          if (found.note) say.warn(found.note);
         }
         return;
       }

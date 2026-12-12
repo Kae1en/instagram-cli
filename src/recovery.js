@@ -198,30 +198,105 @@ function csrfToken(ig, fallback = '') {
 
 // A plain POST to the mobile API. Bodies here are unsigned (the app sends these
 // paths unsigned too), so the library's `sign()` must not wrap them.
-async function post(ig, path, form) {
-  const response = await ig.request.send({
+// `state.cookieUserId` throws when there is no session cookie, and every one of these
+// calls runs logged out — so it is read defensively, never directly.
+function cookieUserId(ig) {
+  try {
+    return ig.state.cookieUserId || '';
+  } catch {
+    return '';
+  }
+}
+
+// `retries` exists for the one endpoint that answers logged out (`users/lookup`):
+// Instagram rate-limits it per IP well before it rate-limits anything else, and a
+// single 429 there used to kill the whole recover command.
+async function post(ig, path, form, { retries = 0, baseDelay = 2000 } = {}) {
+  const payload = {
     method: 'POST',
     url: path,
     form: {
       _csrftoken: csrfToken(ig),
       _uuid: ig.state.uuid,
-      _uid: ig.state.cookieUserId || '',
+      _uid: cookieUserId(ig),
       device_id: ig.state.deviceId,
       guid: ig.state.uuid,
       ...form,
     },
+  };
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const response = await ig.request.send(payload);
+      return response.body ?? {};
+    } catch (error) {
+      const status = error?.response?.statusCode || error?.response?.status;
+      const retryable = status === 429 || status === 503;
+      if (!retryable || attempt >= retries) throw error;
+      const after = Number(error?.response?.headers?.['retry-after']);
+      const wait = Number.isFinite(after) && after > 0 ? after * 1000 : baseDelay * 2 ** attempt;
+      say.dim(`rate limited on ${path} — waiting ${Math.round(wait / 1000)}s`);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 60000)));
+    }
+  }
+}
+
+// Existence check that does not touch `users/lookup`. Measured on the web ajax route:
+// a handle that does NOT exist answers `200 {"user":true,"authenticated":false,"status":"ok"}`,
+// while an existing account is pushed straight into the anti-scripting checkpoint
+// (`400 {"message":"checkpoint_required","is_vetted":...}`). So the clean `ok` reply is
+// the "no such account" signal, which is the opposite of what the field name suggests.
+async function existenceViaLogin(query) {
+  const loginroutes = require('./loginroutes');
+  const session = await loginroutes.openLoginPage();
+  const reply = await loginroutes.post(session, '/api/v1/web/accounts/login/ajax/', {
+    username: query,
+    enc_password: loginroutes.encPassword(`recovery-probe-${Date.now()}`),
+    queryParams: '{}',
+    optIntoOneTap: 'false',
+    stopDeletionNonce: '',
+    stopDeletionTS: '',
+    lsd: session.lsd,
+    jazoest: session.jazoest,
+    _csrftoken: session.csrf,
   });
-  return response.body ?? {};
+  const body = reply.body || {};
+  const checkpoint = Boolean(body.checkpoint_url) || body.message === 'checkpoint_required';
+  const cleanOk = body.status === 'ok' && !checkpoint;
+  return { exists: checkpoint ? true : !cleanOk, checkpoint, body };
 }
 
 // --- 1. who is this ----------------------------------------------------------
 
-async function lookup({ ig, query }) {
+async function lookup({ ig, query, retries = 2, oracle = null }) {
   const q = String(query || '').trim().replace(/^@/, '');
   if (!q) throw new Error('give me a username, email or phone number');
-  debug(`lookup ${q.includes('@') ? 'email' : /^\+?\d{6,}$/.test(q) ? 'phone' : 'username'}`);
-  const body = await post(ig, PATHS.lookup, { q, skip_recovery: '1' });
-  return { body, identity: identity(body) };
+  const kind = q.includes('@') ? 'email' : /^\+?\d{6,}$/.test(q) ? 'phone' : 'username';
+  debug(`lookup ${kind}`);
+
+  try {
+    const body = await post(ig, PATHS.lookup, { q, skip_recovery: '1' }, { retries });
+    return { body, identity: identity(body), source: 'lookup', partial: false };
+  } catch (error) {
+    const status = error?.response?.statusCode || error?.response?.status;
+    if (status !== 429) throw error;
+    // Cooldown outlasted the retries. Answer the question that can still be answered.
+    const probe = await (oracle || existenceViaLogin)(q);
+    const identityBody = {
+      user: { username: probe.exists ? q : undefined },
+      exists: probe.exists,
+      checkpoint_required: probe.checkpoint,
+    };
+    return {
+      body: identityBody,
+      identity: { username: probe.exists ? q : undefined, exists: probe.exists },
+      source: 'web-oracle',
+      partial: true,
+      note: probe.exists
+        ? 'users/lookup is rate limited — the web oracle confirms the account exists; retry later for masked email/phone'
+        : 'users/lookup is rate limited, and the web oracle says no such username — if you passed an email or phone, retry later',
+    };
+  }
 }
 
 // --- 2. send the code --------------------------------------------------------

@@ -234,3 +234,54 @@ test('contacts collects every masked destination and ignores plain fields', () =
   });
   assert.deepEqual(found.sort(), ['+1*******89', 'a***@x.com']);
 });
+
+// A 429 on `users/lookup` is a cooldown, not an answer — it used to kill the whole
+// recover command on the first hit.
+test('a rate-limited lookup retries before it gives up', async () => {
+  let attempts = 0;
+  const ig = fakeClient(() => {
+    attempts += 1;
+    if (attempts < 3) {
+      const error = new Error('429 Too Many Requests');
+      error.response = { statusCode: 429, headers: { 'retry-after': '0' } };
+      throw error;
+    }
+    return { status: 'ok', user: { pk: 7, username: 'someone' } };
+  });
+
+  const found = await recovery.lookup({ ig, query: 'someone', retries: 3 });
+  assert.equal(attempts, 3);
+  assert.equal(found.partial, false);
+  assert.equal(found.identity.username, 'someone');
+});
+
+test('a lookup still rate limited after the retries answers from the web oracle', async () => {
+  const ig = fakeClient(() => {
+    const error = new Error('429 Too Many Requests');
+    error.response = { statusCode: 429, headers: {} };
+    throw error;
+  });
+
+  const found = await recovery.lookup({
+    ig,
+    query: 'someone',
+    retries: 1,
+    oracle: async () => ({ exists: true, checkpoint: true, body: {} }),
+  });
+
+  assert.equal(found.partial, true);
+  assert.equal(found.source, 'web-oracle');
+  assert.equal(found.identity.exists, true);
+  assert.equal(found.identity.username, 'someone');
+  assert.match(found.note, /rate limited/);
+});
+
+test('a non-429 lookup failure is raised, not papered over', async () => {
+  const ig = fakeClient(() => {
+    const error = new Error('500 Internal Server Error');
+    error.response = { statusCode: 500, headers: {} };
+    throw error;
+  });
+
+  await assert.rejects(() => recovery.lookup({ ig, query: 'someone', retries: 2 }), /500/);
+});
