@@ -1728,7 +1728,7 @@ function buildProgram() {
       say.dim(`build   ${report.build}`);
       say.dim(`ua      ${report.userAgent}`);
       for (const [key, value] of Object.entries(report.ids)) {
-        say.dim(`${key.padEnd(14)}${value}`);
+        say.dim(`${key.padEnd(16)}${value}`);
       }
       if (device) say.dim(`fingerprint loaded for @${user.username}`);
     });
@@ -1823,7 +1823,7 @@ function buildProgram() {
         { label: 'METHOD', value: (r) => r.method },
         { label: 'ROUTE', value: (r) => r.path },
         { label: 'HTTP', value: (r) => r.status },
-        { label: 'SAID', value: (r) => (r.errorType ? String(r.errorType).slice(0, 44) : 'ok') },
+        { label: 'SAID', value: (r) => (r.errorType ? String(r.errorType).slice(0, 44) : r.ok ? 'ok' : '—') },
       ]);
       const reachable = rows.filter((r) => r.ok).length;
       say.info(`${reachable}/${rows.length} routes answered ok`);
