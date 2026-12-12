@@ -227,8 +227,11 @@ Fields: `username`, `enc_password` = `#PWD_INSTAGRAM_BROWSER:0:<ts>:<base64 plai
 - `jazoest` is `"2"` + the sum of the csrftoken's character codes.
 - `trustedDeviceRecords` is sent by other tools and answers **HTTP 500** here. Verified by
   bisecting one field at a time against the live endpoint. It is deliberately absent.
-- `{"user":true,"authenticated":false,"status":"ok"}` is the wrong-credentials answer. It
-  carries no message. Anything that reads it as "no such user" is guessing.
+- `{"user":true,"authenticated":false,"status":"ok"}` carries **no information at all**.
+  Measured: a handle that exists and a handle invented on the spot return byte-identical
+  replies, with the right password and with a deliberately wrong one. It is not a
+  wrong-credentials signal and it is not a user-existence signal. Code must not read it
+  as either.
 
 ### Two bugs that mattered
 
@@ -242,6 +245,48 @@ Fields: `username`, `enc_password` = `#PWD_INSTAGRAM_BROWSER:0:<ts>:<base64 plai
 
 `insta login --routes` runs each route and prints the verdict, so a refusal names itself:
 route, http status, verdict, and what Instagram actually said.
+
+### The gates, measured
+
+Every password route was walked until it either authenticated or proved it was not
+reading the password. Nothing here is inferred; each line is a reply that was seen.
+
+| route | what it does with a password | evidence |
+|---|---|---|
+| app, `POST /api/v1/accounts/login/` | never looks at it | `needs_upgrade` at **449, 460, 470, 480, 490, 500, 510, 520, 530, 540** — eleven versions, same answer. Not a version floor, a closed door. |
+| web, email identifier | never looks at it | right password and deliberately wrong password both return `400 checkpoint_required / AuthPlatformAntiScriptingException`. |
+| web, handle identifier | never looks at it | right password and wrong password both return the identical `200 {"user":true,"authenticated":false,"status":"ok"}`. An invented handle returns that same body. |
+| app, CAA Bloks flow | never looks at it | a known-wrong password and the supplied one produce the same 9079-byte reply, byte for byte, apart from one random ref key. Both say `CAA_LOGIN_FALLBACK:fallback_triggered`. |
+
+The `apc` parameter on `/auth_platform/?apc=…` is **1352 base64url chars → 1014 bytes,
+249 of 256 distinct byte values, no zlib/gzip/brotli header**. It is ciphertext or an
+opaque server-side handle. It cannot be decoded, forged, or replayed into another
+session. `GET /auth_platform/?apc=…&__a=1` answers `{"__ar":1,"error":1357055,
+"errorSummary":"Your Request Couldn't be Processed"}`.
+
+`POST /api/v1/web/auth_platform/`, `/api/v1/accounts/auth_platform/` and
+`/api/v1/web/accounts/password/reset/` are all **404**. The web recovery send endpoint
+(`/api/v1/web/accounts/account_recovery_send_ajax/`) is still live; the reset **link**
+routes on the same host are not.
+
+**The consequence, stated plainly:** no route on this surface evaluates a password
+without a device attestation that Termux cannot produce (Play Integrity on the app
+side, the anti-scripting checkpoint on the web side). A password login from a
+scripted client is not blocked by a bug that can be patched out — it is blocked by
+attestation. The two routes that do end in a session are `--sessionid` (a real cookie)
+and `insta recover` (a code delivered to the account owner). Both need one human
+moment; neither can be automated from outside the account.
+
+### The qe/sync landmine
+
+`ig.account.login()` calls `qe.syncLoginExperiments()` before anything else whenever
+`state.passwordEncryptionPubKey` is unset. That endpoint is 404, so **every** mobile
+password login died before it reached the login endpoint — the error surfaced as
+`404 /api/v1/qe/sync/`, not as a login failure. `compat.primePasswordKey()` seeds the
+RSA pair from launcher/sync first, through the CAA transport (a bare POST to
+launcher/sync answers `400` with no key headers; the full CAA header set is what makes
+it answer, key id 226). With the key present the library skips qe/sync entirely and the
+route returns its real verdict.
 
 ## Endpoint classes
 Pacing treats classes differently because Instagram does. `trace` labels every route:

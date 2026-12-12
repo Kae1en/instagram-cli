@@ -91,6 +91,35 @@ function modernise(ig, seed) {
   return ig;
 }
 
+// `ig.account.login()` calls `qe.syncLoginExperiments()` first whenever the client has
+// no password-encryption key, and `/api/v1/qe/sync/` now answers 404 — so every password
+// login died before it ever reached the login endpoint. The RSA pair rides the response
+// HEADERS of launcher/sync, but only on a request carrying the full CAA header set: a
+// bare POST there answers 400 with no key at all. So the sync rides src/caa.js, which is
+// the transport that already proves this works (verified live: key id 226).
+// Required lazily — caa.js requires this module.
+async function primePasswordKey(ig, { timeoutMs = 20000 } = {}) {
+  if (!ig?.state) return false;
+  if (ig.state.passwordEncryptionPubKey) return true;
+
+  const { CaaLogin } = require('./caa');
+  const flow = new CaaLogin(ig);
+  let timer;
+  const ceiling = new Promise((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  try {
+    await Promise.race([flow.syncPasswordEncryptionKeys(), ceiling]);
+  } finally {
+    clearTimeout(timer);
+    try {
+      flow.transport.close();
+    } catch {}
+  }
+  return Boolean(ig.state.passwordEncryptionPubKey);
+}
+
 function report() {
   const info = applied || { ...CONSTANTS, chrome: CHROME_VERSION, vendor: VENDOR, path: 'not applied yet' };
   return {
@@ -113,5 +142,6 @@ module.exports = {
   deviceFor,
   applyCurrentDevice,
   modernise,
+  primePasswordKey,
   report,
 };

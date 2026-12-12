@@ -137,6 +137,7 @@ async function reauthenticate(config = loadConfig()) {
       await applyCookies(ig, cookies);
       user = await ig.account.currentUser();
     } else {
+      await compat.primePasswordKey(ig).catch(() => false);
       user = await ig.account.login(username, auth.password).catch(async (err) => {
         if (err instanceof IgCheckpointError) {
           await resilience.solveChallenge(ig, { ask });
@@ -228,6 +229,8 @@ async function login({ username, password, config = loadConfig() }) {
   }
 
   await ig.simulate.preLoginFlow().catch(() => {});
+  // Without a password key the library's login() fires qe/sync first, which is 404 now.
+  await compat.primePasswordKey(ig).catch(() => false);
   let result;
   try {
     result = await ig.account.login(username, pass);

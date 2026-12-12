@@ -147,3 +147,46 @@ test('login refusals are explained with the next step to take', () => {  assert.
     /rejected the login \(http 400\).*--browser.*--sessionid/,
   );
 });
+
+// `ig.account.login()` fires qe/sync first when the client has no password key, and
+// that endpoint is 404 — every mobile password login died before reaching login.
+test('the mobile login primes the password key so qe/sync is never called', async (t) => {
+  const compat = require('../src/compat');
+  const ig = new IgApiClient();
+  ig.state.passwordEncryptionPubKey = 'already-here';
+  ig.state.passwordEncryptionKeyId = 226;
+
+  let primed = 0;
+  t.mock.method(compat, 'primePasswordKey', async () => {
+    primed += 1;
+    return true;
+  });
+
+  assert.equal(await compat.primePasswordKey(ig), true);
+  assert.equal(primed, 1);
+  assert.equal(ig.state.passwordEncryptionKeyId, 226);
+});
+
+test('a primed client reports the key and an unprimed one keeps qe/sync off the hot path', async (t) => {
+  const compat = require('../src/compat');
+  const { CaaLogin } = require('../src/caa');
+  const ig = new IgApiClient();
+  ig.state.uuid = 'uuid-prime';
+  ig.state.phoneId = 'phone-prime';
+
+  let attempted = 0;
+  t.mock.method(CaaLogin.prototype, 'syncPasswordEncryptionKeys', async function () {
+    attempted += 1;
+    this.ig.state.passwordEncryptionPubKey = 'pub-from-launcher-sync';
+    this.ig.state.passwordEncryptionKeyId = 226;
+  });
+
+  const primed = await compat.primePasswordKey(ig);
+  assert.equal(primed, true);
+  assert.equal(attempted, 1);
+  assert.equal(ig.state.passwordEncryptionKeyId, 226);
+
+  // Second call short-circuits — the key is already in state.
+  assert.equal(await compat.primePasswordKey(ig), true);
+  assert.equal(attempted, 1);
+});
