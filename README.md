@@ -236,11 +236,30 @@ Where each refusal leads:
 `--sessionid` takes one value: it fetches `csrftoken` from the homepage and the user id
 from the web `current_user` endpoint, so you do not have to hunt for three cookies.
 
+### The web checkpoint (email / SMS code)
+
+A fresh account or a new device makes the web login answer with
+`checkpoint_url: /auth_platform/?apc=...` instead of a session. The page is a Relay
+app, so the CLI talks to its GraphQL operations directly: it opens the checkpoint,
+reads the challenge (email or SMS), sends the code, follows the redirect and keeps the
+`sessionid` it lands on.
+
+```bash
+insta login -u you@mail.com -p 'secret' --code 123456   # one-shot, no browser
+INSTA_CODE=123456 insta login -u you@mail.com -p 'secret'
+insta login -u you@mail.com -p 'secret'                 # prompts when stdin is a TTY
+insta verify -u you@mail.com --code 123456              # finish an existing checkpoint
+```
+
+The password is encrypted with the page's current v10 envelope (X25519 + NaCl box,
+AES-256-GCM, timestamp as AAD) read from the login page at request time, so the
+server's rotating key is always the one it just handed out.
+
 ### The Android app login (CAA)
 
 Instagram has closed the legacy password endpoint for modern accounts — it answers
 "your version of Instagram is out of date" for any identity. `insta` therefore announces a
-current app (449.0.0.52.84 on Android 14) and, when the legacy route is refused, switches
+current app (458.0.0.58.163 on Android 14) and, when the legacy route is refused, switches
 to the app's own Bloks login flow: a real device identity, an attestation nonce, password
 encryption, then the credentials. 2FA and profile-code screens are walked in the same
 terminal.
