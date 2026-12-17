@@ -89,6 +89,7 @@ function buildProgram() {
     .option('--port <port>', 'debug port for --attach', '9222')
     .option('--keep-open', 'leave the browser window open after capture')
     .option('--sessionid <id>', 'log in with a sessionid cookie')
+    .option('--code <code>', 'verification code for the email/SMS checkpoint (else $INSTA_CODE or prompt)')
     .option('--cookies <header>', 'paste a cookie header from devtools')
     .option('--remember', 'store the credentials (0600); supplied passwords are saved by default')
     .option('--routes', 'show what each login route answers, then stop')
@@ -141,7 +142,7 @@ function buildProgram() {
       // Browser by default when Chrome exists. --api forces the web/API login route.
       const wantsBrowser =
         options.browser ||
-        (!options.api && !options.cookies && !options.sessionid && Boolean(browser.findChrome()));
+        (!options.api && !options.caa && !options.cookies && !options.sessionid && Boolean(browser.findChrome()));
 
       if (wantsBrowser || options.attach) {
         // Browser route: fill what we were given, ask for the rest, let instagram
@@ -211,7 +212,7 @@ function buildProgram() {
         methodOverride = 'caa';
       } else {
         try {
-          const result = await client.login({ username: options.username, password: options.password });
+          const result = await client.login({ username: options.username, password: options.password, code: options.code });
           user = result.user;
           ig = result.ig;
         } catch (err) {

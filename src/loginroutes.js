@@ -26,6 +26,8 @@
 // from the csrftoken: "2" + the sum of its character codes.
 
 const crypto = require('crypto');
+const nacl = require('tweetnacl');
+const { blake2b } = require('blakejs');
 
 const { say } = require('./util');
 
@@ -93,6 +95,60 @@ function encPassword(password, at = Date.now()) {
   return `#PWD_INSTAGRAM_BROWSER:0:${at}:${Buffer.from(String(password), 'utf8').toString('base64')}`;
 }
 
+// Current web login (page ships InstagramPasswordEncryption key_id/public_key/version 10).
+// Envelope: version 10, timestamp, then a binary blob:
+//   [1][key_id][u16 sealed_len][sealed AES key][16-byte tag][ciphertext]
+// AES-256-GCM with a zero nonce and the timestamp as AAD encrypts the password;
+// the AES key is sealed to the server's X25519 key with NaCl box (ephemeral keypair,
+// blake2b-24 nonce over ephemeral_pub||server_pub).
+function encPasswordV10(pubKeyId, pubKeyHex, password, at = Math.floor(Date.now() / 1000)) {
+  const ts = String(at);
+  const aesKey = crypto.randomBytes(32);
+  const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, Buffer.alloc(12));
+  cipher.setAAD(Buffer.from(ts, 'utf8'));
+  const ciphertext = Buffer.concat([cipher.update(String(password), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  const peerPub = Buffer.from(pubKeyHex, 'hex');
+  const ephemeral = nacl.box.keyPair();
+  const shared = nacl.box.before(new Uint8Array(peerPub), ephemeral.secretKey);
+  const nonce = Buffer.from(blake2b(Buffer.concat([Buffer.from(ephemeral.publicKey), peerPub]), null, 24));
+  const sealed = Buffer.from(nacl.box.after(new Uint8Array(aesKey), new Uint8Array(nonce), shared));
+  const sealedLength = Buffer.alloc(2);
+  sealedLength.writeUInt16LE(sealed.length);
+  const blob = Buffer.concat([
+    Buffer.from([1, Number(pubKeyId) & 0xff]),
+    sealedLength,
+    sealed,
+    tag,
+    ciphertext,
+  ]);
+  return `#PWD_INSTAGRAM_BROWSER:10:${ts}:${blob.toString('base64')}`;
+}
+
+// Read an inline `"Key",[],{...}` JSON object out of the login page.
+function embeddedJson(html, key) {
+  const marker = `"${key}",[],{`;
+  const start = html.indexOf(marker);
+  if (start === -1) return null;
+  const open = start + marker.length - 1;
+  let depth = 0;
+  for (let i = open; i < Math.min(html.length, open + 5000); i += 1) {
+    if (html[i] === '{') depth += 1;
+    else if (html[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(open, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 // --- the page-scoped session -------------------------------------------------
 
 async function openLoginPage({ fetchImpl = fetch, userAgent = WEB_UA } = {}) {
@@ -115,6 +171,8 @@ async function openLoginPage({ fetchImpl = fetch, userAgent = WEB_UA } = {}) {
     rolloutHash: picked(html, 'rollout_hash'),
     deviceId: picked(html, 'device_id') || cookieByName('ig_did'),
     mid: cookieByName('mid'),
+    passwordEncryption: embeddedJson(html, 'InstagramPasswordEncryption'),
+    webSessionId: crypto.randomUUID(),
     html,
   };
   session.jazoest = jazoest(csrf);
@@ -147,6 +205,8 @@ async function post(session, path, form, { fetchImpl = fetch } = {}) {
       'x-asbd-id': ASBD_ID,
       'x-requested-with': 'XMLHttpRequest',
       'x-instagram-ajax': session.rolloutHash || '1',
+      'x-web-session-id': session.webSessionId,
+      ...(session.deviceId ? { 'x-web-device-id': session.deviceId } : {}),
       'x-fb-lsd': session.lsd,
       referer: LOGIN_PAGE,
       origin: ORIGIN,
@@ -180,7 +240,7 @@ function classify({ status, body = {} }) {
   if (body.authenticated === true) return { ok: true, kind: 'ok' };
   if (body.two_factor_required) return { ok: false, kind: '2fa', twoFactor: body.two_factor_info || {} };
   if (body.checkpoint_url || /challenge|checkpoint/.test(text)) {
-    return { ok: false, kind: 'checkpoint', detail: body.checkpoint_url || 'challenge_required' };
+    return { ok: false, kind: 'checkpoint', detail: body.checkpoint_url || 'challenge_required', checkpointUrl: body.checkpoint_url || '' };
   }
   if (body.recaptcha_needed || /recaptcha/.test(text)) return { ok: false, kind: 'captcha' };
   if (/'authenticated'\s*:\s*false/.test(body.raw || '')) {
@@ -241,7 +301,9 @@ async function webLogin({
 
   const attempt = await post(session, '/api/v1/web/accounts/login/ajax/', {
     username: identifier,
-    enc_password: encPassword(password),
+    enc_password: session.passwordEncryption?.public_key
+      ? encPasswordV10(session.passwordEncryption.key_id, session.passwordEncryption.public_key, password)
+      : encPassword(password),
     queryParams: '{}',
     optIntoOneTap: 'false',
     stopDeletionNonce: '',
@@ -296,7 +358,12 @@ async function webLogin({
     throw Object.assign(new Error(explain(after, { identifier })), { kind: after.kind, verdict: after });
   }
 
-  throw Object.assign(new Error(explain(verdict, { identifier })), { kind: verdict.kind, verdict });
+  throw Object.assign(new Error(explain(verdict, { identifier })), {
+    kind: verdict.kind,
+    verdict,
+    session,
+    checkpointUrl: verdict.checkpointUrl || '',
+  });
 }
 
 // Confirm a sessionid works and tell the caller who it belongs to.
@@ -360,6 +427,8 @@ module.exports = {
   APP_ID,
   ASBD_ID,
   encPassword,
+  encPasswordV10,
+  embeddedJson,
   jazoest,
   parseSetCookie,
   setCookies,

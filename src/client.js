@@ -213,7 +213,7 @@ async function probeRoutes({ identifier, password, config = loadConfig() } = {})
   return probe;
 }
 
-async function login({ username, password, config = loadConfig() }) {
+async function login({ username, password, config = loadConfig(), code }) {
   if (!username) throw new Error('username or email required: insta login -u <username|email>');
   const ig = buildClient(config);
   resilience.generateDevice(ig, username);
@@ -225,7 +225,7 @@ async function login({ username, password, config = loadConfig() }) {
   // Emails go straight to the web endpoint. Handles try mobile first, but fall
   // through on checkpoint/device friction so the same terminal flow continues.
   if (String(username).includes('@')) {
-    return loginWithWeb({ identifier: username, password: pass, config });
+    return loginWithWeb({ identifier: username, password: pass, config, code });
   }
 
   await ig.simulate.preLoginFlow().catch(() => {});
@@ -259,20 +259,20 @@ async function login({ username, password, config = loadConfig() }) {
         return await loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
       } catch (caaError) {
         say.warn(`app login refused (${caaError.message.slice(0, 80)}) — trying the web endpoint`);
-        return loginWithWeb({ identifier: username, password: pass, config });
+        return loginWithWeb({ identifier: username, password: pass, config, code });
       }
     } else if (err instanceof IgCheckpointError) {
       try {
         return await loginWithCaa({ username, password: pass, config, ask: (message) => ask(`${message}: `) });
       } catch {
         say.warn('app login could not complete — trying the web login');
-        return loginWithWeb({ identifier: username, password: pass, config });
+        return loginWithWeb({ identifier: username, password: pass, config, code });
       }
     } else if (err instanceof IgLoginBadPasswordError) {
       throw new Error('bad password');
     } else if (err instanceof IgLoginInvalidUserError) {
       // Handle rejected — could be an email, a renamed account, or a typo. Try web.
-      return loginWithWeb({ identifier: username, password: pass, config });
+      return loginWithWeb({ identifier: username, password: pass, config, code });
     } else {
       throw err;
     }
@@ -321,19 +321,80 @@ async function loginWithCookies({ cookies, username, config = loadConfig() }) {
 
 // Web login path: works with a username *or* an email, returns cookies, no device
 // registration call, no checkpoint in the common case.
-async function loginWithWeb({ identifier, password, config = loadConfig(), onTwoFactor }) {
+// Instagram's new web checkpoint: POST returns {checkpoint_url: /auth_platform/?apc=...}.
+// The page is a Relay shell; the real challenge (email/SMS code) is fetched and
+// answered over GraphQL. One code from the account's own inbox finishes it.
+async function finishWebCheckpoint({ identifier, error, code }) {
+  const platform = require('./authplatform');
+  const checkpointUrl = error.checkpointUrl || error.verdict?.checkpointUrl;
+  if (!checkpointUrl || !checkpointUrl.includes('auth_platform')) {
+    throw error;
+  }
+  const state = await platform.openCheckpoint({ checkpointUrl, session: error.session });
+  const challenge = await platform.viewChallenge(state);
+  let content = challenge.data || {};
+  if (challenge.kind === 'picker') {
+    const choices = Array.isArray(content.challenge_options) ? content.challenge_options : [];
+    throw new Error(`instagram wants a challenge choice: ${choices.map((c) => c.challenge_name).join(', ') || 'none offered'}`);
+  }
+  if (!content.challenge_name && content.error_message) {
+    throw new Error(`checkpoint refused: ${content.error_message}`);
+  }
+  const channel = content.challenge_name || 'unknown';
+  say.dim(`${content.screen_content_heading || 'Verification code'}: ${channel}${content.resend_code_cooldown ? ` (resend cooldown ${content.resend_code_cooldown}s)` : ''}`);
+
+  let value = String(code || process.env.INSTA_CODE || '').trim();
+  if (!value) {
+    if (!stdin.isTTY) {
+      throw Object.assign(new Error(`verification code required for ${channel} — pass --code <code> or set INSTA_CODE`), { kind: 'checkpoint', checkpointUrl });
+    }
+    value = String(await ask('verification code: ')).trim();
+  }
+  if (!value) throw new Error('no verification code supplied');
+
+  const submitted = await platform.submitCode(state, value);
+  if (submitted.error_message || submitted.error_style) {
+    throw Object.assign(new Error(`verification code rejected: ${submitted.error_message || submitted.error_style}`), {
+      kind: 'checkpoint',
+      checkpointUrl,
+    });
+  }
+  const redirectUri = submitted.redirect_uri || '/';
+  const landed = await platform.followRedirect(state, redirectUri);
+  if (!landed.sessionid) {
+    throw new Error(`checkpoint accepted the code but no sessionid was issued (last hop ${landed.url || '?'} ${landed.status || ''})`);
+  }
+  const cookies = landed.cookies.map(({ name, value: v }) => ({ name, value: v, domain: '.instagram.com', secure: true }));
+  if (!cookies.some((c) => c.name === 'ds_user_id')) {
+    const owner = await loginroutes.webSessionOwner({ sessionId: landed.sessionid });
+    if (!owner.ok) throw new Error(`sessionid issued but /users/me refused it: ${owner.message}`);
+    cookies.push({ name: 'ds_user_id', value: String(owner.pk), domain: '.instagram.com', secure: true });
+  }
+  return { cookies, user: { username: identifier.includes('@') ? undefined : identifier }, route: 'web+auth_platform', checkpointUrl };
+}
+
+async function loginWithWeb({ identifier, password, config = loadConfig(), onTwoFactor, code }) {
   if (!identifier) throw new Error('username or email required');
   let pass = password || process.env.INSTA_PASSWORD;
   if (!pass) pass = await askSecret(`password for ${identifier}: `);
 
   const config_ = config;
-  const result = await loginroutes.webLogin({
-    identifier,
-    password: pass,
-    onTwoFactor: onTwoFactor || (async () => ask('2FA code: ')),
-    totpSecret: totpSecret(config_),
-    totp,
-  });
+  let result;
+  try {
+    result = await loginroutes.webLogin({
+      identifier,
+      password: pass,
+      onTwoFactor: onTwoFactor || (async () => ask('2FA code: ')),
+      totpSecret: totpSecret(config_),
+      totp,
+    });
+  } catch (error) {
+    if (error.kind === 'checkpoint' && String(error.checkpointUrl || error.verdict?.checkpointUrl || '').includes('auth_platform')) {
+      result = await finishWebCheckpoint({ identifier, error, code });
+    } else {
+      throw error;
+    }
+  }
 
   let cookies = result.cookies;
   const pk = result.user?.pk || result.body?.userId;

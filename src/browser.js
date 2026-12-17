@@ -115,7 +115,11 @@ function launchChrome(binary, port) {
     '--window-size=460,900',
     'about:blank',
   ];
-  if (process.platform === 'android' || process.getuid?.() === 0) {
+  if (process.platform === 'android') {
+    // Termux has no display for a windowed browser; headless=new still exposes the
+    // DevTools port, so puppeteer can drive the same login page.
+    args.unshift('--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage');
+  } else if (process.getuid?.() === 0) {
     args.unshift('--no-sandbox', '--disable-dev-shm-usage');
   }
 

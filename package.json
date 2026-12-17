@@ -12,13 +12,17 @@
   },
   "scripts": {
     "start": "node ./bin/insta.js",
-    "test": "node --test test/smoke.js test/resilience.js test/login.js test/ui.js test/trace.js test/pacing.js test/update.js test/caa.js test/recovery.js test/loginroutes.js test/android.js"
+    "test": "node --test test/smoke.js test/resilience.js test/login.js test/ui.js test/trace.js test/pacing.js test/update.js test/caa.js test/recovery.js test/loginroutes.js test/android.js test/authplatform.js"
   },
   "dependencies": {
+    "blakejs": "^1.2.1",
     "commander": "^15.1.0",
     "image-size": "^0.7.4",
     "instagram-private-api": "^1.46.1",
     "puppeteer-core": "^26.1.0",
-    "tough-cookie": "2.5.0"
+    "socks": "^2.8.3",
+    "socks-proxy-agent": "^10.1.0",
+    "tough-cookie": "2.5.0",
+    "tweetnacl": "^1.0.3"
   }
 }

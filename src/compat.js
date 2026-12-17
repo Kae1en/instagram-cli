@@ -17,9 +17,9 @@
 const path = require('path');
 
 const CONSTANTS = {
-  APP_VERSION: '449.0.0.52.84',
-  APP_VERSION_CODE: '1079242191',
-  BLOKS_VERSION_ID: '799db3e387d7a21a19c72918b8698b6cd28a1516ade363792c100ed45a0f9f0b',
+  APP_VERSION: '458.0.0.58.163',
+  APP_VERSION_CODE: '386421837',
+  BLOKS_VERSION_ID: 'd96f8dc4158d4986956144f99013cee053145556d6f3a8985ca33df0f78699ea',
 };
 
 // The old samples run Android 6-8, which a 2024-era app version cannot be installed

@@ -20,12 +20,21 @@
 
 const crypto = require('crypto');
 const http2 = require('http2');
+const tls = require('tls');
 const zlib = require('zlib');
+const { SocksClient } = require('socks');
 
 const { say } = require('./util');
 const compat = require('./compat');
 
 const caaDomain = 'b.i.instagram.com';
+const transportSettings = {
+  headerTableSize: 65536,
+  enablePush: false,
+  maxConcurrentStreams: 1000,
+  initialWindowSize: 6291456,
+  maxHeaderListSize: 262144,
+};
 const offlineExperimentGroup = 'caa_iteration_v3_perf_ig_4';
 const latencyQplMarkerId = 36707139;
 const usdidRegistrationDocId = '124930351917786857261002920888';
@@ -71,11 +80,40 @@ function decodeBody(raw, encoding) {
 class CaaTransport {
   constructor(host) {
     this.origin = `https://${host}`;
+    this.host = host;
     this.session = null;
+    // Optional SOCKS5 egress for CAA (e.g. socks5h://127.0.0.1:9050). Off by default.
+    this.proxy = process.env.INSTA_SOCKS || process.env.INSTA_PROXY || '';
   }
 
-  request(method, path, headers, body, timeoutMs) {
-    const session = this.connect();
+  parseProxy() {
+    const match = /^socks5h?:\/\/([^:]+):(\d+)$/i.exec(this.proxy);
+    if (!match) throw new Error(`unsupported proxy for CAA: ${this.proxy}`);
+    return { host: match[1], port: Number(match[2]) };
+  }
+
+  async dial() {
+    const proxy = this.parseProxy();
+    const { socket } = await SocksClient.createConnection({
+      proxy: { host: proxy.host, port: proxy.port, type: 5 },
+      command: 'connect',
+      destination: { host: this.host, port: 443 },
+    });
+    return tls.connect({
+      socket,
+      servername: this.host,
+      ALPNProtocols: ['h2'],
+      minVersion: 'TLSv1.3',
+      maxVersion: 'TLSv1.3',
+      ciphers: 'TLS_AES_128_GCM_SHA256',
+      ecdhCurve: 'X25519:P-256',
+      sigalgs: 'ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha256',
+      secureOptions: noLegacyExtensions,
+    });
+  }
+
+  async request(method, path, headers, body, timeoutMs) {
+    const session = await this.connect();
     return new Promise((resolve, reject) => {
       const stream = session.request({
         [http2.constants.HTTP2_HEADER_METHOD]: method,
@@ -134,25 +172,25 @@ class CaaTransport {
     this.session = null;
   }
 
-  connect() {
+  async connect() {
     if (this.session && !this.session.closed && !this.session.destroyed) return this.session;
     this.close();
-    const session = http2.connect(this.origin, {
-      ALPNProtocols: ['h2'],
-      minVersion: 'TLSv1.3',
-      maxVersion: 'TLSv1.3',
-      ciphers: 'TLS_AES_128_GCM_SHA256',
-      ecdhCurve: 'X25519:P-256',
-      sigalgs: 'ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha256',
-      secureOptions: noLegacyExtensions,
-      settings: {
-        headerTableSize: 65536,
-        enablePush: false,
-        maxConcurrentStreams: 1000,
-        initialWindowSize: 6291456,
-        maxHeaderListSize: 262144,
-      },
-    });
+    const authorized = this.proxy ? await this.dial() : undefined;
+    const session = http2.connect(
+      this.origin,
+      authorized
+        ? { createConnection: () => authorized, settings: transportSettings }
+        : {
+            ALPNProtocols: ['h2'],
+            minVersion: 'TLSv1.3',
+            maxVersion: 'TLSv1.3',
+            ciphers: 'TLS_AES_128_GCM_SHA256',
+            ecdhCurve: 'X25519:P-256',
+            sigalgs: 'ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha256',
+            secureOptions: noLegacyExtensions,
+            settings: transportSettings,
+          },
+    );
     session.setTimeout(15000, () => {
       if (session.connecting) session.destroy(new Error('HTTP/2 connect timed out'));
     });
