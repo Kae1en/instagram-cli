@@ -111,7 +111,13 @@ async function waitNow(cls) {
   // Reserve the slot before sleeping so a queued caller sees the new time.
   slot.lastAt = Date.now() + delay;
   save(state);
-  if (delay > 0) await sleep(delay);
+  // A learned gap can reach the ceiling. A minute of silence is indistinguishable
+  // from a hang — say what is happening before waiting it out.
+  if (delay >= 5000) {
+    const { say } = require('./util');
+    say.dim(`pacing: ${cls} gap ${delay >= 60000 ? `${Math.round(delay / 60000)}m` : `${Math.round(delay / 1000)}s`} — waiting`);
+  }
+  if (delay > 0) await require('./util').sleep(delay);
   return delay;
 }
 

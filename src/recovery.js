@@ -215,6 +215,9 @@ async function post(ig, path, form, { retries = 0, baseDelay = 2000 } = {}) {
   const payload = {
     method: 'POST',
     url: path,
+    // request-promise has no default timeout. Without one a stalled socket hangs the
+    // whole command instead of failing — and the retry loop never gets to fire.
+    timeout: 15000,
     form: {
       _csrftoken: csrfToken(ig),
       _uuid: ig.state.uuid,

@@ -111,3 +111,16 @@ test('clear wipes both the events and the aggregated map', async () => {
   assert.equal(trace.summary().length, 0);
   assert.equal(trace.recent(10).length, 0);
 });
+
+// A POST that is not a write: the recovery lookup is a login-class read. Left in the
+// write class, one 429 there widened the write gap to thirteen minutes and every
+// following write command sat in silence before its first request.
+test('recovery lookup and account recovery routes classify as login, not write', () => {
+  const { kindOf } = require('../src/trace');
+  assert.equal(kindOf('/api/v1/users/lookup/', 'POST'), 'login');
+  assert.equal(kindOf('/api/v1/accounts/send_password_reset/', 'POST'), 'login');
+  assert.equal(kindOf('/api/v1/web/accounts/account_recovery_send_ajax/', 'POST'), 'login');
+  // A real write is still a write.
+  assert.equal(kindOf('/api/v1/media/123/like/', 'POST'), 'write');
+  assert.equal(kindOf('/api/v1/friendships/create/42/', 'POST'), 'write');
+});

@@ -65,3 +65,36 @@ test('pacing can be switched off from config', () => {
   assert.equal(pacing.settings(config).enabled, false);
   setConfigPath('safety.pacing', true);
 });
+
+// A learned gap can reach the fifteen-minute ceiling. Waiting it out in silence is
+// indistinguishable from a hang — the notice is the only thing that tells the user
+// the command is alive.
+test('a long pacing wait announces itself instead of hanging silently', async () => {
+  const pacing = require('../src/pacing');
+  const { say } = require('../src/util');
+
+  const original = pacing.wait;
+  const before = pacing.load();
+  const state = pacing.load();
+  state.classes.read = { gap: 60000, hits: 1, lastAt: Date.now(), ok: 0 };
+  state.classes.login = { gap: 2500, hits: 0, lastAt: 0, ok: 0 };
+  pacing.save(state);
+
+  const originalDim = say.dim;
+  const seen = [];
+  say.dim = (line) => seen.push(String(line));
+
+  // 60 s of real sleeping is not on the menu: stub the timer the module captured.
+  const realSleep = require('../src/util').sleep;
+  require('../src/util').sleep = async () => 0;
+
+  try {
+    await pacing.wait('read');
+  } finally {
+    say.dim = originalDim;
+    require('../src/util').sleep = realSleep;
+    pacing.save(before);
+  }
+
+  assert.ok(seen.some((line) => /pacing: read gap/.test(line)), `expected a pacing notice, saw ${JSON.stringify(seen)}`);
+});

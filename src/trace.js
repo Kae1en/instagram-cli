@@ -32,7 +32,7 @@ const ROUTES = path.join(PATHS.root, 'routes.json');
 const RING = 400;
 const FLUSH_MS = 600;
 
-const LOGIN_RE = /accounts\/login|accounts\/two_factor|accounts\/create|accounts\/check_confirmation|challenge|accounts\/send_password_reset/i;
+const LOGIN_RE = /accounts\/login|accounts\/two_factor|accounts\/create|accounts\/check_confirmation|challenge|accounts\/send_password_reset|users\/lookup|account_recovery/i;
 const UPLOAD_RE = /rupload|upload\/photo|upload\/video|media\/upload/i;
 const DM_RE = /direct_v2|direct\/|direct_message/i;
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);

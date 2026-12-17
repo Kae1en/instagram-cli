@@ -32,6 +32,10 @@ const { say } = require('./util');
 const ORIGIN = 'https://www.instagram.com';
 const LOGIN_PAGE = `${ORIGIN}/accounts/login/`;
 const APP_ID = '936619743392459';
+
+// Hard ceilings. A stalled request must surface as an error, never as a hang.
+const PAGE_TIMEOUT_MS = 20000;
+const POST_TIMEOUT_MS = 25000;
 const ASBD_ID = '129477';
 
 // A current desktop Chrome is what the login page serves downleveled HTML to;
@@ -92,7 +96,12 @@ function encPassword(password, at = Date.now()) {
 // --- the page-scoped session -------------------------------------------------
 
 async function openLoginPage({ fetchImpl = fetch, userAgent = WEB_UA } = {}) {
-  const response = await fetchImpl(LOGIN_PAGE, { headers: { 'user-agent': userAgent } });
+  // Node's fetch has no default timeout. Without a ceiling the whole command can hang
+  // on a stalled TLS handshake instead of reporting a refusal.
+  const response = await fetchImpl(LOGIN_PAGE, {
+    headers: { 'user-agent': userAgent },
+    signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+  });
   const html = await response.text();
   const cookies = setCookies(response.headers);
   const cookieByName = (name) => cookies.find((cookie) => cookie.name === name)?.value || '';
@@ -144,6 +153,7 @@ async function post(session, path, form, { fetchImpl = fetch } = {}) {
       cookie: session.cookieHeader(),
     },
     body: new URLSearchParams(form).toString(),
+    signal: AbortSignal.timeout(POST_TIMEOUT_MS),
   });
 
   absorb(session, setCookies(response.headers));
